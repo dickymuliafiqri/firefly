@@ -25,12 +25,12 @@ import (
 )
 
 // maxRequestBodyBytes caps how much of a client body we buffer. Chat payloads
-// with large context windows can be several MiB; 32 MiB is a generous ceiling
-// that still prevents a memory-exhaustion vector.
+// on this gateway carry long context windows but stay well under a few MiB;
+// 4 MiB bounds peak heap under concurrency without rejecting real traffic.
 const (
-	maxRequestBodyBytes   = 32 << 20
-	initialRequestBodyCap = 16 * 1024  // 16 KiB pre-allocation covers most chat payloads
-	maxRecycleBufferSize  = 512 * 1024 // 512 KiB; larger buffers are discarded to GC
+	maxRequestBodyBytes   = 4 << 20
+	initialRequestBodyCap = 16 * 1024       // 16 KiB pre-allocation covers most chat payloads
+	maxRecycleBufferSize  = 2 * 1024 * 1024 // 2 MiB; larger buffers are discarded to GC
 )
 
 var (

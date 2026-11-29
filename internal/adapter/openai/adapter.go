@@ -9,12 +9,15 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dickymuliafiqri/firefly/internal/domain"
 	"github.com/dickymuliafiqri/firefly/internal/ports"
 	"github.com/dickymuliafiqri/firefly/internal/transport/upstream"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // ClientPool is the outbound client cache the adapter dials through.
@@ -395,10 +398,10 @@ func reclassifyFalse200(status int, header http.Header, body []byte) (attemptRes
 	}, true
 }
 
-// buildBody decodes just enough of the request to rewrite "model" to the
-// upstream model name, then re-marshals. It preserves all other fields verbatim
-// by decoding into a generic map — this keeps us forward-compatible with new
-// OpenAI parameters without touching this code.
+// buildBody applies the operator-controlled edits to an inbound chat body: the
+// upstream model name and the output-token policy. Only those fields are
+// patched with sjson, so a long context is not decoded and re-marshalled on
+// every request. Fields the adapter does not touch survive byte-for-byte.
 func (a *Adapter) buildBody(req ports.ForwardRequest, t *domain.Target) ([]byte, error) {
 	// Prefer BodyBytes (already read by the handler); fall back to Body.
 	raw := req.BodyBytes
@@ -409,28 +412,29 @@ func (a *Adapter) buildBody(req ports.ForwardRequest, t *domain.Target) ([]byte,
 		}
 		raw = b
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return []byte("{}"), nil
 	}
+	// The previous map-based decode rejected every non-object payload. Keep
+	// that contract: sjson can only patch fields on a JSON object.
+	if trimmed[0] != '{' || !json.Valid(raw) {
+		return nil, errors.New("invalid JSON body")
+	}
 
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, fmt.Errorf("invalid JSON body: %w", err)
+	out := raw
+	if t != nil && t.UpstreamModel != "" {
+		patched, err := sjson.SetBytes(out, "model", t.UpstreamModel)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite model: %w", err)
+		}
+		out = patched
 	}
-	// Overwrite only the model field; everything else is untouched.
-	if t.UpstreamModel != "" {
-		mb, _ := json.Marshal(t.UpstreamModel)
-		obj["model"] = mb
-	}
-	// Apply the configured output-token default/floor so a missing or too-small
-	// client limit does not let reasoning tokens exhaust the budget before a
-	// visible answer is produced.
-	a.applyMaxTokensPolicy(obj)
-	out, err := json.Marshal(obj)
+	patched, err := a.applyMaxTokensPolicy(out)
 	if err != nil {
-		return nil, fmt.Errorf("re-marshal request body: %w", err)
+		return nil, err
 	}
-	return out, nil
+	return patched, nil
 }
 
 // outputTokenFields are the OpenAI-compatible field names that cap generated
@@ -438,53 +442,59 @@ func (a *Adapter) buildBody(req ports.ForwardRequest, t *domain.Target) ([]byte,
 var outputTokenFields = []string{"max_completion_tokens", "max_output_tokens", "max_tokens"}
 
 // applyMaxTokensPolicy enforces Config.DefaultMaxTokens and Config.MinMaxTokens
-// on the request body in place. It is a no-op when both are 0, preserving the
+// with a targeted JSON edit. It is a no-op when both are 0, preserving the
 // adapter's transparent pass-through behavior.
 //
-// Rules:
+// Rules match the previous map-based implementation exactly:
 //   - If the client sends none of max_tokens/max_completion_tokens/max_output_tokens
 //     and DefaultMaxTokens > 0, inject max_tokens = DefaultMaxTokens.
 //   - If the client sends one of those fields but its value is below
 //     MinMaxTokens, raise that same field to MinMaxTokens.
-//
-// Only the field the client already used is modified so we never introduce a
-// field the upstream may reject; when injecting from scratch we use max_tokens,
-// the most broadly accepted spelling.
-func (a *Adapter) applyMaxTokensPolicy(obj map[string]json.RawMessage) {
+//   - null decodes to zero for an int64, so it is treated as a present zero and
+//     raised to the floor; a non-integer value is treated as absent.
+func (a *Adapter) applyMaxTokensPolicy(body []byte) ([]byte, error) {
 	if a.cfg.DefaultMaxTokens <= 0 && a.cfg.MinMaxTokens <= 0 {
-		return
+		return body, nil
 	}
 
-	// Find the first present output-token field and its numeric value.
 	presentField := ""
 	var presentVal int64
 	for _, f := range outputTokenFields {
-		raw, ok := obj[f]
-		if !ok {
+		v := gjson.GetBytes(body, f)
+		if !v.Exists() {
 			continue
 		}
-		var v int64
-		if err := json.Unmarshal(raw, &v); err != nil {
-			// Non-integer (e.g. null or malformed) — treat as absent so we can
-			// still apply a sane default rather than pass through a bad value.
+		switch v.Type {
+		case gjson.Null:
+			// encoding/json leaves the int64 at zero for null without error.
+			presentVal = 0
+		case gjson.Number:
+			n, err := strconv.ParseInt(v.Raw, 10, 64)
+			if err != nil {
+				// A float or an out-of-range value was rejected by the old
+				// decoder too, so it still counts as absent.
+				continue
+			}
+			presentVal = n
+		default:
 			continue
 		}
 		presentField = f
-		presentVal = v
 		break
 	}
 
-	if presentField == "" {
-		// No client-supplied limit: inject the default if configured.
-		if a.cfg.DefaultMaxTokens > 0 {
-			mb, _ := json.Marshal(a.cfg.DefaultMaxTokens)
-			obj["max_tokens"] = mb
-		}
-	} else if a.cfg.MinMaxTokens > 0 && presentVal < a.cfg.MinMaxTokens {
-		// Client value too small: raise the same field to the floor.
-		mb, _ := json.Marshal(a.cfg.MinMaxTokens)
-		obj[presentField] = mb
+	out := body
+	var err error
+	switch {
+	case presentField == "" && a.cfg.DefaultMaxTokens > 0:
+		out, err = sjson.SetBytes(out, "max_tokens", a.cfg.DefaultMaxTokens)
+	case presentField != "" && a.cfg.MinMaxTokens > 0 && presentVal < a.cfg.MinMaxTokens:
+		out, err = sjson.SetBytes(out, presentField, a.cfg.MinMaxTokens)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("apply max_tokens policy: %w", err)
+	}
+	return out, nil
 }
 
 // secret resolves the upstream credential value from SecretLookup or target KeySlot.

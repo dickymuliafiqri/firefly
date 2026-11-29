@@ -262,20 +262,30 @@ func (b *idleBody) watch() {
 	}
 }
 
+// bufferedCopyThreshold decides between two costs. Below it, copying the body
+// into an exact-size slice is cheap and lets the grown buffer go back into the
+// pool; above it, the copy would double peak heap for no benefit, so ownership
+// of the buffer's backing array is transferred to the caller instead.
+const bufferedCopyThreshold = 64 << 10
+
 // RelayBuffered copies a non-streaming JSON body through, buffering it so the
 // caller can (a) know the size for Content-Length and (b) inspect the body for
 // error mapping before committing a status code.
 //
-// It returns the body bytes; the caller writes the status + body.
+// It returns the body bytes; the caller writes the status + body. Short bodies
+// are exact-size copies backed by a recycled pool buffer. Long bodies are the
+// pool buffer's own array and are deliberately NOT returned to the pool.
 func RelayBuffered(body io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20 // 32 MiB safety cap
 	}
 	buf := bufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
+	// A transferred buffer has Len() > 0, so the deferred guard cannot put it
+	// back while the caller still holds the slice. The short-body path resets
+	// the buffer before returning, which makes it eligible again.
 	defer func() {
-		if buf.Cap() <= 512*1024 {
-			buf.Reset()
+		if buf != nil && buf.Cap() <= 512*1024 && buf.Len() == 0 {
 			bufferPool.Put(buf)
 		}
 	}()
@@ -285,12 +295,22 @@ func RelayBuffered(body io.Reader, maxBytes int64) ([]byte, error) {
 	copyBufferPool.Put(copyBuf)
 
 	if err != nil && !errors.Is(err, io.EOF) {
+		buf.Reset()
 		return nil, err
 	}
 	if n > maxBytes {
+		buf.Reset()
 		return nil, errors.New("upstream response exceeds max buffered size")
 	}
-	res := make([]byte, buf.Len())
-	copy(res, buf.Bytes())
-	return res, nil
+	if buf.Len() == 0 {
+		buf.Reset()
+		return []byte{}, nil
+	}
+	if buf.Len() <= bufferedCopyThreshold {
+		res := make([]byte, buf.Len())
+		copy(res, buf.Bytes())
+		buf.Reset()
+		return res, nil
+	}
+	return buf.Bytes(), nil
 }

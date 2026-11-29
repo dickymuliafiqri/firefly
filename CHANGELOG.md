@@ -5,6 +5,10 @@ All notable changes to the Firefly project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- **Bounded peak heap under large-context traffic (`internal/server/handlers.go`, `internal/adapter/openai/adapter.go`, `internal/adapter/openai/relay.go`)**: a gateway serving ~130k-token prompts was retaining close to 1 GiB of live Go heap because every request copied its whole body several times and buffers above the recycle threshold were handed to the GC. The inbound body ceiling is now 4 MiB (was 32 MiB) and the request buffer pool recycles up to 2 MiB (was 512 KiB). `buildBody` patches `model` and the output-token policy with `sjson` instead of decoding and re-marshalling the entire payload: a 500 KB context now allocates ~508 KB / 3 allocs per request instead of ~1.05 MB / 17 allocs, and unrelated fields keep their exact wire form. `RelayBuffered` transfers the pooled array for bodies over 64 KiB instead of making a second exact-size copy (~2.08 MB vs ~2.79 MB for 700 KB), while short bodies stay exact-size copies so the grown buffer returns to the pool (8 KiB: 8.3 KB / 3 allocs, no regression). Regression coverage: `internal/server/body_limits_test.go` (real handler accepts 1 MiB, refuses 4 MiB+ with 413, pool reuse), `internal/adapter/openai/relay_bounded_test.go` (large transfer is not pooled, small buffer is recycled, oversized body is reset), `internal/adapter/openai/body_build_test.go` (verbatim fields, token policy branches, non-object rejection, allocation ceiling).
+
 ## [1.55.0] - 2026-11-21
 ### Added
 - **Interactive Dashboard Terminal (`internal/server/terminal*.go`, `frontend/src/pages/TerminalPage.tsx`)**:
