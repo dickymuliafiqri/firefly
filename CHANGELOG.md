@@ -5,6 +5,10 @@ All notable changes to the Firefly project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- **Dependency security updates**: bumped the indirect `github.com/insomniacslk/dhcp` to the patched pseudo-version (GHSA-jp3c-6v3g-mpxv) and the frontend Vite lockfiles (`bun.lock`, `package-lock.json`) to `6.4.6` (GHSA-8g5g-mxqh-grgj). Undici is already at `8.11.2` in both lockfiles, above every patched version in the remaining advisories.
+
 ## [1.57.0] - 2026-12-03
 ### Added
 - **Per-upstream background health check interval (`internal/domain/`, `internal/config/`, `internal/transport/upstream/`, `internal/storage/turso/`, `internal/server/`, `frontend/src/`)**: each upstream now carries `health_check_interval_ms`, editable in **Upstreams → Resilience** in seconds. It defaults to 300000 ms (5 minutes), replacing the old single process-wide cadence; `0` disables background probing for that upstream. The value round-trips through JSON config, the built snapshot, `GET /api/settings`, and the nullable Turso column, so dashboard saves never reset it. `HealthChecker.Run` now drives every upstream on its own deadline from one supervised timer (re-reading the snapshot at most 15 seconds later so hot reloads take effect), and probes an upstream once on first sight before following its interval. `-health-check-interval` / `FIREFLY_HEALTH_CHECK_INTERVAL` remains the master on/off switch (`0` disables all background checks).
