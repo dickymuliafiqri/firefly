@@ -5,9 +5,12 @@ All notable changes to the Firefly project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.57.1] - 2026-12-03
 ### Fixed
 - **Dependency security updates**: bumped the indirect `github.com/insomniacslk/dhcp` to the patched pseudo-version (GHSA-jp3c-6v3g-mpxv) and the frontend Vite lockfiles (`bun.lock`, `package-lock.json`) to `6.4.6` (GHSA-8g5g-mxqh-grgj). Undici is already at `8.11.2` in both lockfiles, above every patched version in the remaining advisories.
+
+### Docs/version
+- `frontend/package.json` bumped to `1.57.1`; release tag `v1.57.1`.
 
 ## [1.57.0] - 2026-12-03
 ### Added
