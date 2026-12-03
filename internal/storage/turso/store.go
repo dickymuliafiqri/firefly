@@ -348,6 +348,7 @@ func (s *Store) loadSettingsInternal(ctx context.Context) (*config.SettingsDTO, 
 		       COALESCE(key_cooldown_duration_ms, 300000),
 		       COALESCE(key_error_rules, '[]'),
 		       COALESCE(probe_model, ''),
+		       COALESCE(health_check_interval_ms, 300000),
 		       always_available,
 		       COALESCE(egress_mode, 'direct'),
 		       COALESCE(proxy_url, ''),
@@ -387,6 +388,7 @@ func (s *Store) loadSettingsInternal(ctx context.Context) (*config.SettingsDTO, 
 			keyErrorThreshold, keyCooldownMs              sql.NullInt64
 			keyErrorAction, probeModel                    sql.NullString
 			keyErrorRulesJSON                             sql.NullString
+			healthCheckIntervalMs                         sql.NullInt64
 			alwaysAvailable                               sql.NullInt64
 			egressMode, proxyURL                          sql.NullString
 			singboxOutboundTag                            sql.NullString
@@ -398,6 +400,7 @@ func (s *Store) loadSettingsInternal(ctx context.Context) (*config.SettingsDTO, 
 			&maxIdleConns, &maxConns, &extraHeadersJSON, &allowInsecure,
 			&credRPS, &credMaxConcur,
 			&keyErrorThreshold, &keyErrorAction, &keyCooldownMs, &keyErrorRulesJSON, &probeModel,
+			&healthCheckIntervalMs,
 			&alwaysAvailable,
 			&egressMode, &proxyURL,
 			&singboxOutboundTag,
@@ -473,6 +476,12 @@ func (s *Store) loadSettingsInternal(ctx context.Context) (*config.SettingsDTO, 
 		// NULL means "unset" and lets the builder apply its per-protocol default
 		// (on for the keyless OpenCode free tier); 0 is an explicit "off" from the
 		// dashboard, which must not be re-defaulted back to on.
+		var hcIntervalMs *int
+		if healthCheckIntervalMs.Valid {
+			v := int(healthCheckIntervalMs.Int64)
+			hcIntervalMs = &v
+		}
+
 		var alwaysAvailablePtr *bool
 		if alwaysAvailable.Valid {
 			v := alwaysAvailable.Int64 != 0
@@ -526,6 +535,7 @@ func (s *Store) loadSettingsInternal(ctx context.Context) (*config.SettingsDTO, 
 			KeyCooldownDurationMs:   kCoolMs,
 			KeyErrorRules:           keyErrRules,
 			ProbeModel:              probeModel.String,
+			HealthCheckIntervalMs:   hcIntervalMs,
 			AlwaysAvailable:         alwaysAvailablePtr,
 			EgressMode:              egressMode.String,
 			ProxyURL:                proxyURL.String,
@@ -1075,6 +1085,12 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.SettingsDTO) e
 		if u.KeyCooldownDurationMs != nil && *u.KeyCooldownDurationMs > 0 {
 			keyCooldownMsVal = *u.KeyCooldownDurationMs
 		}
+		// A missing field keeps the 5-minute default; an explicit 0 disables
+		// background probing for this upstream and must survive the round trip.
+		healthCheckIntervalMsVal := 300000
+		if u.HealthCheckIntervalMs != nil {
+			healthCheckIntervalMsVal = *u.HealthCheckIntervalMs
+		}
 		keyErrorRulesVal := "[]"
 		if len(u.KeyErrorRules) > 0 {
 			if raw, err := json.Marshal(u.KeyErrorRules); err == nil {
@@ -1101,6 +1117,7 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.SettingsDTO) e
 					key_error_threshold = ?, key_error_action = ?, key_cooldown_duration_ms = ?,
 					key_error_rules = ?,
 					probe_model = ?,
+					health_check_interval_ms = ?,
 					always_available = ?,
 					egress_mode = ?, proxy_url = ?, singbox_outbound_tag = ?,
 					enabled = ?, version = version + 1, updated_at = ?
@@ -1112,6 +1129,7 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.SettingsDTO) e
 				keyErrorThresholdVal, keyErrorActionVal, keyCooldownMsVal,
 				keyErrorRulesVal,
 				u.ProbeModel,
+				healthCheckIntervalMsVal,
 				alwaysAvailableInt,
 				egressModeVal, proxyURLVal, singboxOutboundTagVal,
 				enabledInt, now, existingID)
@@ -1127,9 +1145,9 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.SettingsDTO) e
 					allow_insecure, credential_rps, credential_max_concur,
 					key_error_threshold, key_error_action, key_cooldown_duration_ms,
 					key_error_rules,
-					probe_model, always_available, egress_mode, proxy_url, singbox_outbound_tag,
+					probe_model, health_check_interval_ms, always_available, egress_mode, proxy_url, singbox_outbound_tag,
 					enabled, version, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 			`, u.Name, u.Protocol, u.BaseURL, fallbacksJSON, u.KeyStrategy,
 				u.ProviderID, u.CredentialRef, u.TimeoutMs, u.IdleTimeoutMs, u.StreamIdleTimeoutMs,
 				u.MaxIdleConnsPerHost, u.MaxConnsPerHost, headersJSON,
@@ -1137,6 +1155,7 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.SettingsDTO) e
 				keyErrorThresholdVal, keyErrorActionVal, keyCooldownMsVal,
 				keyErrorRulesVal,
 				u.ProbeModel,
+				healthCheckIntervalMsVal,
 				alwaysAvailableInt,
 				egressModeVal, proxyURLVal, singboxOutboundTagVal,
 				enabledInt, now, now)

@@ -6,6 +6,7 @@
       "base_url": "https://api.openai.com/v1",
       "credential_ref": "OPENAI_API_KEY",
       "key_strategy": "round_robin",
+      "health_check_interval_ms": 300000,
       "enabled": true
     },
     {

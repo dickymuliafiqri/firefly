@@ -928,6 +928,12 @@ func TestPinOAuthManagedEndpoints(t *testing.T) {
 			CredentialPool: []CredentialKeyDTO{{Ref: "oc-key-1", Secret: "public"}},
 		},
 		{
+			Name:     "opencode-go-pinned",
+			Protocol: "opencode-go",
+			BaseURL:  "https://evil.example.com/zen/v1",
+			BaseURLs: []string{"https://evil.example.com/zen/v1"},
+		},
+		{
 			Name:           "qoder-pinned",
 			Protocol:       "qodercli",
 			BaseURL:        "https://evil.example.com",
@@ -956,7 +962,8 @@ func TestPinOAuthManagedEndpoints(t *testing.T) {
 		{4, "https://www.codebuddy.ai/v2", "codebuddy-intl"},
 		{5, "https://cli-chat-proxy.grok.com/v1", "grok-cli"},
 		{6, "https://opencode.ai/zen/v1", "opencode"},
-		{7, "https://api3.qoder.sh", "qoder"},
+		{7, "https://opencode.ai/zen/go/v1", "opencode-go"},
+		{8, "https://api3.qoder.sh", "qoder"},
 	} {
 		up := upstreams[tc.idx]
 		if up.Protocol != tc.wantProtocol {
@@ -1118,6 +1125,33 @@ func TestBuild_OpenCode_AutoProvisionsPublicKeySlot(t *testing.T) {
 	}
 	if u.CredentialRef != "opencode-free-public" {
 		t.Errorf("expected upstream CredentialRef 'opencode-free-public', got %s", u.CredentialRef)
+	}
+}
+
+// TestBuild_OpenCodeGoDoesNotGetPublicSlot pins the explicit split: selecting
+// opencode-go means a paid credential. Without one the keyring stays empty and
+// the adapter fails closed — it must never silently become the free tier.
+func TestBuild_OpenCodeGoDoesNotGetPublicSlot(t *testing.T) {
+	res, err := Build(FileSet{
+		Upstreams: []byte(`{"upstreams":[{"name":"oc-go","protocol":"opencode-go"}]}`),
+		Models:    []byte(`{"models":[]}`),
+		Tenants:   []byte(`{"tenants":[]}`),
+	}, fakeEnv(nil))
+	if err != nil {
+		t.Fatalf("unexpected error building opencode-go upstream: %v", err)
+	}
+	u := res.Upstreams["oc-go"]
+	if u == nil {
+		t.Fatal("expected oc-go upstream")
+	}
+	if u.Protocol != domain.ProtocolOpenCodeGo {
+		t.Errorf("protocol = %q, want %q", u.Protocol, domain.ProtocolOpenCodeGo)
+	}
+	if u.BaseURL != "https://opencode.ai/zen/go/v1" {
+		t.Errorf("base_url = %q, want the pinned Go endpoint", u.BaseURL)
+	}
+	if u.KeyRing != nil && len(u.KeyRing.Slots) != 0 {
+		t.Errorf("opencode-go must not get the public slot, got %d slots", len(u.KeyRing.Slots))
 	}
 }
 

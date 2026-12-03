@@ -62,7 +62,12 @@ func NormalizeProtocol(proto string) string {
 		return string(ProtocolCodeBuddyIntl)
 	case "grok_cli", "grok", "gcli", "grok-build":
 		return string(ProtocolGrokCLI)
-	case "opencode_go", "opencode-go", "ocg", "oc":
+	// The Go subscription is an explicitly selected protocol, not a tier that
+	// an OpenCode upstream slides into once a credential appears. Only the
+	// historical bare `oc` alias still means the Zen free tier.
+	case "opencode_go", "opencode-go", "ocg":
+		return string(ProtocolOpenCodeGo)
+	case "oc":
 		return string(ProtocolOpenCode)
 	case "qoder", "qodercli", "qoder-cli":
 		return string(ProtocolQoder)

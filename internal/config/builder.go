@@ -500,28 +500,20 @@ func translateUpstream(i int, d UpstreamDTO, envLookup func(string) (string, boo
 	proto := normalizeProtocol(d.Protocol)
 
 	switch domain.Protocol(proto) {
-	case domain.ProtocolOpenAI, domain.ProtocolAnthropic, domain.ProtocolAntigravity, domain.ProtocolCline, domain.ProtocolCodeBuddyCN, domain.ProtocolCodeBuddyIntl, domain.ProtocolGrokCLI, domain.ProtocolOpenCode, domain.ProtocolQoder:
+	case domain.ProtocolOpenAI, domain.ProtocolAnthropic, domain.ProtocolAntigravity, domain.ProtocolCline, domain.ProtocolCodeBuddyCN, domain.ProtocolCodeBuddyIntl, domain.ProtocolGrokCLI, domain.ProtocolOpenCode, domain.ProtocolOpenCodeGo, domain.ProtocolQoder:
 		// Valid protocol
 	default:
 		return nil, &ValidationError{Field: fmt.Sprintf("upstreams[%d].protocol", i), Msg: "unsupported protocol: " + proto}
 	}
 
-	if domain.Protocol(proto) == domain.ProtocolOpenCode || domain.Protocol(proto) == domain.ProtocolOpenCodeGo {
-		isFree := len(d.CredentialPool) == 0 && len(d.APIKeys) == 0 && d.APIKey == ""
-		if d.BaseURL == "" && len(d.BaseURLs) == 0 {
-			if !isFree || domain.Protocol(proto) == domain.ProtocolOpenCodeGo {
-				d.BaseURL = "https://opencode.ai/zen/go/v1"
-			} else {
-				d.BaseURL = "https://opencode.ai/zen/v1"
-			}
-			d.BaseURLs = []string{d.BaseURL}
-		} else if isFree && d.BaseURL == "https://opencode.ai/zen/go/v1" {
-			d.BaseURL = "https://opencode.ai/zen/v1"
-			if len(d.BaseURLs) == 1 && d.BaseURLs[0] == "https://opencode.ai/zen/go/v1" {
-				d.BaseURLs = []string{d.BaseURL}
-			}
-		}
+	if d.HealthCheckIntervalMs != nil && *d.HealthCheckIntervalMs < 0 {
+		return nil, &ValidationError{Field: fmt.Sprintf("upstreams[%d].health_check_interval_ms", i), Msg: "must be >= 0 (0 disables background health checks)"}
 	}
+
+	// OpenCode Zen and OpenCode Go are two separate, explicitly selected
+	// protocols. Their endpoints come solely from OAuthManagedBaseURL via
+	// pinOAuthManagedEndpoint below — a credential never moves an upstream
+	// from one tier to the other.
 
 	if domain.Protocol(proto) == domain.ProtocolQoder {
 		// Qoder's inference host is fixed (api3); the adapter routes jt- tokens to
@@ -715,9 +707,13 @@ func translateUpstream(i int, d UpstreamDTO, envLookup func(string) (string, boo
 		})
 	}
 
-	// Keyless Free tier auto-provisioning: automatically injects an "opencode-free-public"
-	// key slot for the OpenCode protocol when no credentials are provided. Its value is
-	// the provider's public-tier marker, not a secret — the free tier meters the egress IP.
+	// Keyless Free tier auto-provisioning: an explicitly selected `opencode`
+	// (Zen) upstream with no credentials gets an "opencode-free-public" slot.
+	// `opencode-go` never gets it: that protocol means a paid subscription and
+	// stays empty until the operator supplies an API key, so a DB row whose
+	// secret has not replicated cannot silently become a free-tier upstream.
+	// The slot's value is the provider's public-tier marker, not a secret —
+	// the free tier meters the egress IP.
 	//
 	// The keyless tier is also the case where AlwaysAvailable must default to ON:
 	// the credential is the literal string "public" and the provider meters the
@@ -727,7 +723,7 @@ func translateUpstream(i int, d UpstreamDTO, envLookup func(string) (string, boo
 	// the retryable answer. An explicit `always_available` in the payload still
 	// wins (see pickBool below).
 	freePublicSlot := false
-	if (domain.Protocol(proto) == domain.ProtocolOpenCode || domain.Protocol(proto) == domain.ProtocolOpenCodeGo) && len(slots) == 0 {
+	if domain.Protocol(proto) == domain.ProtocolOpenCode && len(slots) == 0 {
 		slots = append(slots, &domain.KeySlot{
 			Ref:           "opencode-free-public",
 			Secret:        "public",
@@ -877,6 +873,7 @@ func translateUpstream(i int, d UpstreamDTO, envLookup func(string) (string, boo
 		KeyCooldownDurationMs:   pickInt(d.KeyCooldownDurationMs, 300000),
 		KeyErrorRules:           keyErrorRules,
 		ProbeModel:              strings.TrimSpace(d.ProbeModel),
+		HealthCheckIntervalMs:   pickInt(d.HealthCheckIntervalMs, DefaultHealthCheckIntervalMs),
 		AlwaysAvailable:         pickBool(d.AlwaysAvailable, freePublicSlot),
 		EgressMode:              egressMode,
 		ProxyURL:                proxyURL,

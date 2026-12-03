@@ -28,15 +28,16 @@ func buildAlwaysAvailable(t *testing.T, upstreamJSON string, env map[string]stri
 // Cooldowns and revocation are meaningless there — one shared IP exhausts the
 // allowance and every subsequent request was answered locally with "all
 // upstream credentials exhausted" even though the provider was reachable.
-// The upstream is therefore pinned open by default, and only for keyless
-// OpenCode: no other protocol, and no OpenCode upstream that carries a key the
-// operator paid for, is affected.
+// The upstream is therefore pinned open by default, and only for a keyless
+// upstream explicitly selected as OpenCode Zen (`protocol: opencode`).
+// `opencode-go` is a separate paid protocol and is never pinned open by
+// default; neither is any other protocol or a Zen upstream with its own key.
 func TestBuild_KeylessOpenCodeDefaultsAlwaysAvailable(t *testing.T) {
 	if !buildAlwaysAvailable(t, `{"name":"oc","protocol":"opencode"}`, nil) {
 		t.Error("a keyless opencode upstream must default to always_available")
 	}
-	if !buildAlwaysAvailable(t, `{"name":"oc-go","protocol":"opencode-go"}`, nil) {
-		t.Error("a keyless opencode-go upstream must default to always_available")
+	if buildAlwaysAvailable(t, `{"name":"oc-go","protocol":"opencode-go"}`, nil) {
+		t.Error("opencode-go is a paid protocol and must not default to always_available")
 	}
 	// A credential of its own means a real, per-account quota: keep closing it.
 	if buildAlwaysAvailable(t, `{"name":"oc","protocol":"opencode","credential_ref":"OC_KEY"}`,

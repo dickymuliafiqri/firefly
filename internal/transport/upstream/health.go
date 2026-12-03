@@ -24,15 +24,25 @@ import (
 
 // Default health check tuning.
 const (
-	DefaultHealthCheckInterval    = 15 * time.Second
+	// DefaultHealthCheckInterval is the process-wide master switch default
+	// (-health-check-interval). The per-upstream cadence lives in
+	// domain.Upstream.HealthCheckIntervalMs and defaults to 5 minutes in
+	// config.Build; this value is only the loop's idle re-check cadence.
+	DefaultHealthCheckInterval    = 5 * time.Minute
 	DefaultHealthCheckTimeout     = 3 * time.Second
 	DefaultHealthCheckConcurrency = 10
 	DefaultHealthCheckMethod      = http.MethodGet
+
+	// healthSchedulePollCap bounds how long the single scheduler sleeps before
+	// re-reading the snapshot, so an upstream added or given a shorter interval
+	// by a hot reload is picked up without waiting out a 5-minute deadline.
+	healthSchedulePollCap = 15 * time.Second
 )
 
 // HealthCheckConfig holds configuration parameters for the active health checker.
 type HealthCheckConfig struct {
-	// Interval is the duration between periodic probing rounds.
+	// Interval bounds the scheduler's idle re-check and the master flag's
+	// default; each upstream's actual cadence comes from its domain field.
 	Interval time.Duration
 
 	// Timeout is the maximum duration for an individual upstream probe.
@@ -84,6 +94,14 @@ type BreakerManager interface {
 // ClientProvider provides HTTP clients for upstreams.
 type ClientProvider interface {
 	Client(u *domain.Upstream) *http.Client
+}
+
+// healthSchedule is one upstream's next probe deadline and the interval that
+// produced it. A changed interval re-arms the upstream immediately so a
+// dashboard save shortening the cadence takes effect on the next scheduler tick.
+type healthSchedule struct {
+	due      time.Time
+	interval time.Duration
 }
 
 // HealthChecker periodically and concurrently probes upstream hosts using errgroup
@@ -151,27 +169,108 @@ func NewHealthCheckerWithStaticUpstreams(
 	}
 }
 
-// Run starts the periodic health check loop and runs until ctx is cancelled.
-// It executes cleanly without leaking background goroutines.
-func (h *HealthChecker) Run(ctx context.Context) error {
-	ticker := time.NewTicker(h.cfg.Interval)
-	defer ticker.Stop()
+// intervalFor resolves an upstream's effective probe cadence. A snapshot
+// produced by config.Build always carries the operator's resolved value (5m
+// by default); 0 means this upstream opts out of background probing entirely.
+// cfg.Interval is intentionally NOT a fallback here: doing so would re-enable
+// an upstream the operator disabled by setting the field to 0.
+func (h *HealthChecker) intervalFor(u *domain.Upstream) time.Duration {
+	if u == nil || u.HealthCheckIntervalMs <= 0 {
+		return 0
+	}
+	return time.Duration(u.HealthCheckIntervalMs) * time.Millisecond
+}
 
+// Run starts the per-upstream health check loop and runs until ctx is cancelled.
+// A single timer always waits for the earliest due upstream; every upstream is
+// probed on its own cadence, so no goroutine-per-upstream is spawned on each
+// config reload and a hot swap is picked up within healthSchedulePollCap.
+func (h *HealthChecker) Run(ctx context.Context) error {
+	next := make(map[string]healthSchedule)
 	for {
+		upstreams := h.getUpstreams()
+		now := time.Now()
+		delay := h.cfg.Interval
+		haveDeadline := false
+		live := make(map[string]bool, len(upstreams))
+
+		for _, u := range upstreams {
+			if u == nil {
+				continue
+			}
+			live[u.Name] = true
+			interval := h.intervalFor(u)
+			if interval <= 0 {
+				delete(next, u.Name)
+				continue
+			}
+			sched, ok := next[u.Name]
+			if !ok || sched.interval != interval {
+				// First sight (including an upstream just added by a reload) or a
+				// changed interval: probe now, then follow that cadence.
+				sched = healthSchedule{due: now, interval: interval}
+				next[u.Name] = sched
+			}
+			d := time.Until(sched.due)
+			if d < 0 {
+				d = 0
+			}
+			if !haveDeadline || d < delay {
+				delay, haveDeadline = d, true
+			}
+		}
+		for name := range next {
+			if !live[name] {
+				delete(next, name)
+			}
+		}
+		if delay <= 0 {
+			delay = time.Millisecond
+		}
+		if delay > healthSchedulePollCap {
+			delay = healthSchedulePollCap
+		}
+
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-ticker.C:
-			if err := h.ProbeOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		case <-timer.C:
+			if err := h.probeDue(ctx, now, next); err != nil && !errors.Is(err, context.Canceled) {
 				h.logger.Warn("health check round finished with error", "err", err)
 			}
 		}
 	}
 }
 
+// probeDue runs one bounded-concurrency round over the upstreams whose
+// deadline has passed, re-arming each one before its probe is launched.
+func (h *HealthChecker) probeDue(ctx context.Context, now time.Time, next map[string]healthSchedule) error {
+	return h.probeUpstreams(ctx, func(u *domain.Upstream) bool {
+		sched, ok := next[u.Name]
+		return ok && !now.Before(sched.due)
+	}, func(u *domain.Upstream) {
+		interval := h.intervalFor(u)
+		if interval <= 0 {
+			delete(next, u.Name)
+			return
+		}
+		next[u.Name] = healthSchedule{due: now.Add(interval), interval: interval}
+	})
+}
+
 // ProbeOnce runs a single round of parallel probes across all active upstreams
 // using errgroup.WithContext and bounded concurrency via SetLimit.
 func (h *HealthChecker) ProbeOnce(ctx context.Context) error {
+	return h.probeUpstreams(ctx, nil, nil)
+}
+
+func (h *HealthChecker) probeUpstreams(
+	ctx context.Context,
+	due func(*domain.Upstream) bool,
+	rearm func(*domain.Upstream),
+) error {
 	upstreams := h.getUpstreams()
 	if len(upstreams) == 0 {
 		return nil
@@ -185,6 +284,12 @@ func (h *HealthChecker) ProbeOnce(ctx context.Context) error {
 			continue
 		}
 		u := u
+		if due != nil && !due(u) {
+			continue
+		}
+		if rearm != nil {
+			rearm(u)
+		}
 		g.Go(func() error {
 			if gctx.Err() != nil {
 				return gctx.Err()
@@ -273,18 +378,13 @@ func (h *HealthChecker) probeOne(ctx context.Context, u *domain.Upstream) {
 	}
 
 	isOpenCode := u.Protocol == domain.ProtocolOpenCode || u.Protocol == domain.ProtocolOpenCodeGo
-	isFreeOpenCode := false
-	if isOpenCode {
-		if keySecret == "" || strings.EqualFold(keySecret, "public") {
-			keySecret = "public"
-			isFreeOpenCode = true
-		}
-		// Auto-correct endpoint tier mismatch if user configured base URL with wrong tier
-		if isFreeOpenCode && strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/go/v1", "/zen/v1", 1)
-		} else if !isFreeOpenCode && strings.Contains(trimmedBase, "/zen/v1") && !strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/v1", "/zen/go/v1", 1)
-		}
+	// The endpoint follows the protocol, but a Zen probe with a configured key
+	// authenticates with it instead of the anonymous `public` marker. A Go
+	// probe never falls back to the free tier.
+	isFreeOpenCode := u.Protocol == domain.ProtocolOpenCode &&
+		(keySecret == "" || strings.EqualFold(keySecret, "public"))
+	if isFreeOpenCode {
+		keySecret = "public"
 	}
 
 	canProbeModel := u.ProbeModel != "" && (activeSlot != nil || isFreeOpenCode)

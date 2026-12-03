@@ -120,6 +120,16 @@ func (a *Adapter) Forward(ctx context.Context, t *domain.Target, req ports.Forwa
 	}
 	u := t.Upstream
 
+	// An explicitly selected Go upstream has no keyless fallback. Fail closed
+	// instead of sending "Bearer " to the paid endpoint (or, worse, silently
+	// falling back to the free tier the operator did not choose).
+	if u.Protocol == domain.ProtocolOpenCodeGo && a.resolveSecret(u, t) == "" {
+		return &openai.ErrUpstream{
+			Status: http.StatusServiceUnavailable,
+			Body:   []byte(`{"error":{"message":"opencode-go upstream has no credential: configure an OpenCode Go API key","type":"configuration_error"}}`),
+		}
+	}
+
 	bodyBytes := req.BodyBytes
 	if len(bodyBytes) == 0 && req.Body != nil {
 		var err error
@@ -230,29 +240,23 @@ func (a *Adapter) resolveSecret(u *domain.Upstream, t *domain.Target) string {
 	return ""
 }
 
-// buildEndpointURL calculates the full target URL based on whether it's free vs go,
-// and whether the target model requires the Responses API or Anthropic Messages API.
-func buildEndpointURL(u *domain.Upstream, isResponses, isMessages, isFree bool) string {
+// buildEndpointURL appends the verb path to the upstream's configured base URL.
+// The tier is chosen by the operator at config time: `opencode` is pinned to
+// /zen/v1 and `opencode-go` to /zen/go/v1. There is deliberately no credential
+// based rewrite here — a key must never move an upstream between tiers.
+func buildEndpointURL(u *domain.Upstream, isResponses, isMessages bool) string {
 	base := u.BaseURL
 	if base == "" && len(u.BaseURLs) > 0 {
 		base = u.BaseURLs[0]
 	}
 	if base == "" {
-		if isFree {
-			base = DefaultFreeBaseURL
-		} else {
+		if u.Protocol == domain.ProtocolOpenCodeGo {
 			base = DefaultGoBaseURL
+		} else {
+			base = DefaultFreeBaseURL
 		}
 	}
 	base = strings.TrimRight(base, "/")
-
-	// Auto-correct endpoint tier mismatch if user misconfigured base URL:
-	// Free requests (Bearer public) must hit /zen/v1, whereas Go requests (Subscription key) must hit /zen/go/v1.
-	if isFree && strings.Contains(base, "/zen/go/v1") {
-		base = strings.Replace(base, "/zen/go/v1", "/zen/v1", 1)
-	} else if !isFree && strings.Contains(base, "/zen/v1") && !strings.Contains(base, "/zen/go/v1") {
-		base = strings.Replace(base, "/zen/v1", "/zen/go/v1", 1)
-	}
 
 	if isResponses {
 		if strings.HasSuffix(base, "/responses") {
@@ -335,8 +339,16 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 		return attemptResult{err: errors.New("opencode adapter: nil client pool")}
 	}
 
+	// The endpoint stays pinned by protocol, but Zen accepts a credential:
+	// without one it is the anonymous `public` free tier, with one the paid
+	// model request is authenticated as that account. `opencode-go` has no
+	// keyless fallback (Forward fails closed before reaching here).
 	secret := a.resolveSecret(u, t)
-	isFree := secret == "" || secret == "public"
+	isFree := false
+	if u.Protocol == domain.ProtocolOpenCode && (secret == "" || strings.EqualFold(secret, "public")) {
+		secret = "public"
+		isFree = true
+	}
 
 	targetModel := t.UpstreamModel
 	if targetModel == "" {
@@ -348,7 +360,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 
 	isResponses := IsResponsesModel(targetModel)
 	isMessages := IsMessagesModel(targetModel)
-	endpoint := buildEndpointURL(u, isResponses, isMessages, isFree)
+	endpoint := buildEndpointURL(u, isResponses, isMessages)
 
 	var outboundBody []byte
 	if isResponses {

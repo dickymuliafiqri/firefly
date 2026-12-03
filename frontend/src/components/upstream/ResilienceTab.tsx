@@ -3,11 +3,13 @@ import { Field, SwitchRow } from '@/components/ui/Controls';
 import type { KeyErrorRuleDTO } from '@/services/schema';
 
 interface ResilienceTabProps {
+  healthCheckIntervalMs: number;
   alwaysAvailable: boolean;
   keyErrorAction: 'cooldown' | 'deactivate' | 'delete';
   keyErrorThreshold: number;
   keyCooldownDurationMs: number;
   keyErrorRules: KeyErrorRuleDTO[];
+  onHealthCheckIntervalChange: (ms: number) => void;
   onAlwaysAvailableChange: (v: boolean) => void;
   onActionChange: (action: 'cooldown' | 'deactivate' | 'delete') => void;
   onThresholdChange: (threshold: number) => void;
@@ -16,11 +18,13 @@ interface ResilienceTabProps {
 }
 
 export function ResilienceTab({
+  healthCheckIntervalMs,
   alwaysAvailable,
   keyErrorAction,
   keyErrorThreshold,
   keyCooldownDurationMs,
   keyErrorRules,
+  onHealthCheckIntervalChange,
   onAlwaysAvailableChange,
   onActionChange,
   onThresholdChange,
@@ -46,6 +50,37 @@ export function ResilienceTab({
               The Layer 1 policy below is inactive while this is on.
             </p>
           ) : null}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header">
+          <h2>Background health check</h2>
+        </div>
+        <div className="card-body">
+          <p className="hint" style={{ marginBottom: 14 }}>
+            How often Firefly probes this upstream when it is idle, independent of live traffic. The default is 300 seconds (5 minutes). Set 0 to stop probing this upstream; real requests still feed the circuit breaker.
+          </p>
+          <div className="form-grid">
+            <Field
+              label="Interval (seconds)"
+              htmlFor="u-hc-interval"
+              hint="0 disables background health checks for this upstream."
+            >
+              <input
+                id="u-hc-interval"
+                type="number"
+                min="0"
+                step="1"
+                value={Math.round(healthCheckIntervalMs / 1000)}
+                onChange={(e) => {
+                  const seconds = Number(e.target.value);
+                  const safe = Number.isNaN(seconds) || seconds < 0 ? 0 : Math.floor(seconds);
+                  onHealthCheckIntervalChange(safe * 1000);
+                }}
+              />
+            </Field>
+          </div>
         </div>
       </div>
 

@@ -292,7 +292,7 @@ func TestHealthChecker_RunLifecycleAndCleanShutdown(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	up := &domain.Upstream{Name: "up", BaseURL: srv.URL}
+	up := &domain.Upstream{Name: "up", BaseURL: srv.URL, HealthCheckIntervalMs: 10}
 	checker := NewHealthCheckerWithStaticUpstreams(
 		HealthCheckConfig{
 			Interval:    10 * time.Millisecond,
