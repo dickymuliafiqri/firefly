@@ -256,7 +256,7 @@ func TestAdapter_ForwardSanitizesReasoning(t *testing.T) {
 
 	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
 	target := &domain.Target{
-		Upstream:      &domain.Upstream{Name: "test-oc", BaseURL: server.URL + "/zen/v1"},
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
 		UpstreamModel: "mimo-v2.6-flash",
 	}
 
@@ -345,7 +345,7 @@ func TestAdapter_RetriesWithoutReasoningOnRefusal(t *testing.T) {
 
 			adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
 			target := &domain.Target{
-				Upstream:      &domain.Upstream{Name: "test-oc", BaseURL: server.URL + "/zen/v1"},
+				Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
 				UpstreamModel: "glm-5.3-flash-free",
 			}
 			req := ports.ForwardRequest{
@@ -385,7 +385,7 @@ func TestAdapter_DoesNotRetryOtherBadRequests(t *testing.T) {
 
 	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
 	target := &domain.Target{
-		Upstream:      &domain.Upstream{Name: "test-oc", BaseURL: server.URL + "/zen/v1"},
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
 		UpstreamModel: "mimo-v2.6-flash",
 	}
 	req := ports.ForwardRequest{
@@ -600,7 +600,7 @@ func TestAdapter_GoMode_ResponsesStream(t *testing.T) {
 
 	u := &domain.Upstream{
 		Name:          "opencode-go",
-		Protocol:      domain.ProtocolOpenCode,
+		Protocol:      domain.ProtocolOpenCodeGo,
 		BaseURL:       server.URL,
 		CredentialRef: "oc-secret-1",
 	}
@@ -1171,8 +1171,9 @@ func TestAdapter_LiveMuseSparkForward(t *testing.T) {
 
 		target := &domain.Target{
 			Upstream: &domain.Upstream{
-				Name:    "test-oc",
-				BaseURL: server.URL + "/zen/v1",
+				Name:     "test-oc",
+				Protocol: domain.ProtocolOpenCode,
+				BaseURL:  server.URL + "/zen/v1",
 			},
 			UpstreamModel: "union-alpha",
 		}
@@ -1289,4 +1290,79 @@ func TestResolveSessionID_ReadsGateHeader(t *testing.T) {
 	h.Set(HeaderSessionID, "ses_0fffffffffff00000000000000")
 	id := ResolveSessionID(h, "tenant", "req")
 	assert.True(t, IsValidSessionID(id))
+}
+
+// TestAdapter_TierFollowsProtocol pins the endpoint contract (a credential
+// never moves a Zen upstream to Go) and the auth contract: Zen uses `public`
+// only when no key is configured, and sends the configured key when there is
+// one so paid models on the same endpoint can be used.
+func TestAdapter_TierFollowsProtocol(t *testing.T) {
+	var gotAuth, gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	newTarget := func(proto domain.Protocol, secret, base string) *domain.Target {
+		u := &domain.Upstream{Name: "oc", Protocol: proto, BaseURL: base}
+		tgt := &domain.Target{Upstream: u, UpstreamModel: "mimo-v2.6-flash"}
+		if secret != "" {
+			tgt.KeySlot = &domain.KeySlot{Ref: "oc-key", Secret: secret}
+		}
+		return tgt
+	}
+	req := ports.ForwardRequest{
+		Method:    http.MethodPost,
+		Path:      "/chat/completions",
+		Stream:    true,
+		BodyBytes: []byte(`{"model":"mimo-v2.6-flash","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+
+	// Keyless Zen uses the anonymous public marker.
+	require.NoError(t, adapter.Forward(context.Background(),
+		newTarget(domain.ProtocolOpenCode, "", server.URL+"/zen/v1"), req, httptest.NewRecorder()))
+	assert.Equal(t, "Bearer public", gotAuth)
+	assert.Equal(t, "/zen/v1/chat/completions", gotPath)
+
+	// A key on Zen authenticates paid models without changing the endpoint.
+	require.NoError(t, adapter.Forward(context.Background(),
+		newTarget(domain.ProtocolOpenCode, "oc_sk_paid", server.URL+"/zen/v1"), req, httptest.NewRecorder()))
+	assert.Equal(t, "Bearer oc_sk_paid", gotAuth)
+	assert.Equal(t, "/zen/v1/chat/completions", gotPath)
+
+	// Go stays on its own host with its own key.
+	require.NoError(t, adapter.Forward(context.Background(),
+		newTarget(domain.ProtocolOpenCodeGo, "oc_sk_test", server.URL+"/zen/go/v1"), req, httptest.NewRecorder()))
+	assert.Equal(t, "Bearer oc_sk_test", gotAuth)
+	assert.Equal(t, "/zen/go/v1/chat/completions", gotPath)
+}
+
+func TestAdapter_GoWithoutCredentialFailsClosed(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream: &domain.Upstream{
+			Name: "oc-go", Protocol: domain.ProtocolOpenCodeGo, BaseURL: server.URL + "/zen/go/v1",
+		},
+	}
+	req := ports.ForwardRequest{
+		Method: http.MethodPost, Path: "/chat/completions",
+		BodyBytes: []byte(`{"model":"kimi-k3","messages":[]}`),
+	}
+	err := adapter.Forward(context.Background(), target, req, httptest.NewRecorder())
+	require.Error(t, err, "an explicitly selected Go upstream must not silently use the free tier")
+	assert.Equal(t, 0, calls, "no credential means no upstream request")
 }

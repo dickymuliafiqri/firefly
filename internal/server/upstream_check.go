@@ -256,6 +256,14 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 			baseURL = managed
 		}
 	}
+	if protocol == "opencode-go" && apiKey == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(UpstreamCheckResponse{
+			Healthy: false,
+			Message: "api_key is required for protocol opencode-go; select `opencode` for the keyless Zen tier",
+		})
+		return
+	}
 
 	// Timeout configuration
 	timeout := 10 * time.Second
@@ -557,14 +565,8 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if protocol == "opencode" || protocol == "opencode-go" {
-		isFree := apiKey == "" || strings.EqualFold(apiKey, "public")
-		if isFree && strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/go/v1", "/zen/v1", 1)
-		} else if !isFree && strings.Contains(trimmedBase, "/zen/v1") && !strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/v1", "/zen/go/v1", 1)
-		}
-	}
+	// OpenCode Zen and Go are separate protocols with separate pinned hosts;
+	// a supplied credential must never retarget the probe.
 
 	var httpReq *http.Request
 	if reqModel != "" {
@@ -596,7 +598,7 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 				"max_tokens": 10,
 			})
 		} else if protocol == "opencode" || protocol == "opencode-go" {
-			isFree := apiKey == "" || strings.EqualFold(apiKey, "public")
+			isFree := protocol == "opencode" && (apiKey == "" || strings.EqualFold(apiKey, "public"))
 			if opencode.IsMessagesModel(reqModel) {
 				probePath := "/messages"
 				if !strings.HasSuffix(trimmedBase, "/v1") {
@@ -746,8 +748,9 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 			httpReq.Header.Set("x-api-key", apiKey)
 		}
 	} else if protocol == "opencode" || protocol == "opencode-go" {
+		isFree := protocol == "opencode" && (apiKey == "" || strings.EqualFold(apiKey, "public"))
 		effectiveKey := apiKey
-		if effectiveKey == "" || strings.EqualFold(effectiveKey, "public") {
+		if isFree {
 			effectiveKey = "public"
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+effectiveKey)
@@ -757,7 +760,7 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 		httpReq.Header.Set("x-opencode-request", opencode.GenerateRequestID())
 		opencode.ApplySessionHeaders(httpReq.Header, opencode.GenerateSessionID())
 		httpReq.Header.Set("anthropic-version", "2023-06-01")
-		if effectiveKey == "public" {
+		if isFree {
 			httpReq.Header.Set("Accept", "text/event-stream")
 		}
 	} else {
@@ -831,7 +834,7 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 			if strings.Contains(string(bodyBytes), "FreeTierError") || strings.Contains(string(bodyBytes), "free tier can only be used") {
-				errMsg = "OpenCode Free Tier is restricted by provider console to official client sessions. For production use or third-party proxies, configure an OpenCode Go subscription API key (https://opencode.ai/zen/go/v1)."
+				errMsg = "OpenCode Zen free tier is restricted by the provider console to official client sessions. For production use or third-party proxies, create a separate upstream with protocol opencode-go and an OpenCode Go subscription API key."
 			} else if errMsg == "" {
 				errMsg = "Invalid, expired, or unauthorized API key"
 			}
@@ -900,7 +903,7 @@ func (deps RouterDeps) handleCheckUpstream(w http.ResponseWriter, r *http.Reques
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		errMsg := extractUpstreamError(bodyBytes)
 		if strings.Contains(string(bodyBytes), "FreeTierError") || strings.Contains(string(bodyBytes), "free tier can only be used") {
-			errMsg = "OpenCode Free Tier is restricted by provider console to official client sessions. For production use or third-party proxies, configure an OpenCode Go subscription API key (https://opencode.ai/zen/go/v1)."
+			errMsg = "OpenCode Zen free tier is restricted by the provider console to official client sessions. For production use or third-party proxies, create a separate upstream with protocol opencode-go and an OpenCode Go subscription API key."
 		} else if errMsg == "" {
 			errMsg = "Invalid or expired API key"
 		}
@@ -1144,6 +1147,13 @@ func (deps RouterDeps) handleFetchUpstreamModels(w http.ResponseWriter, r *http.
 			baseURL = managed
 		}
 	}
+	if protocol == "opencode-go" && apiKey == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(UpstreamModelsResponse{
+			Message: "api_key is required for protocol opencode-go; select `opencode` for the keyless Zen tier",
+		})
+		return
+	}
 
 	timeout := 10 * time.Second
 	if req.TimeoutMs > 0 {
@@ -1271,14 +1281,8 @@ func (deps RouterDeps) handleFetchUpstreamModels(w http.ResponseWriter, r *http.
 	}
 
 	trimmedBase := strings.TrimRight(baseURL, "/")
-	if protocol == "opencode" || protocol == "opencode-go" {
-		isFree := apiKey == "" || strings.EqualFold(apiKey, "public")
-		if isFree && strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/go/v1", "/zen/v1", 1)
-		} else if !isFree && strings.Contains(trimmedBase, "/zen/v1") && !strings.Contains(trimmedBase, "/zen/go/v1") {
-			trimmedBase = strings.Replace(trimmedBase, "/zen/v1", "/zen/go/v1", 1)
-		}
-	}
+	// OpenCode Zen and Go are separate protocols with separate pinned hosts;
+	// a supplied credential must never retarget the probe.
 	var probeURL string
 	if protocol == "anthropic" {
 		probePath := "/v1/models"
@@ -1324,7 +1328,7 @@ func (deps RouterDeps) handleFetchUpstreamModels(w http.ResponseWriter, r *http.
 		}
 	} else if protocol == "opencode" || protocol == "opencode-go" {
 		effectiveKey := apiKey
-		if effectiveKey == "" || strings.EqualFold(effectiveKey, "public") {
+		if protocol == "opencode" && (apiKey == "" || strings.EqualFold(apiKey, "public")) {
 			effectiveKey = "public"
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+effectiveKey)

@@ -69,6 +69,11 @@ type UpstreamDTO struct {
 	KeyErrorRules         []KeyErrorRuleDTO `json:"key_error_rules,omitempty"`
 	ProbeModel            string            `json:"probe_model,omitempty"`
 
+	// HealthCheckIntervalMs is the background health-probe cadence of this
+	// upstream in milliseconds. Absent = DefaultHealthCheckIntervalMs (5m);
+	// an explicit 0 disables background probing for this upstream.
+	HealthCheckIntervalMs *int `json:"health_check_interval_ms,omitempty"`
+
 	// AlwaysAvailable pins this upstream open: no key cooldown, no key
 	// revocation, no consecutive-error threshold action, and no circuit breaker
 	// for it (domain.Upstream.AlwaysAvailable). A pointer so an explicit `false`
@@ -285,10 +290,14 @@ const (
 	// for slow models to emit their first token (openai's own SDK default read
 	// timeout is longer), yet short enough that a wedged upstream is reclaimed.
 	DefaultStreamIdleTimeoutMs = 120000
-	DefaultMaxIdleConnsPerHost = 200
-	DefaultMaxConnsPerHost     = 400
-	DefaultTenantRPS           = 20.0
-	DefaultTenantMaxConcurrent = 20
+	// DefaultHealthCheckIntervalMs is the per-upstream background health probe
+	// cadence (5 minutes). Keep in sync with upstream.DefaultHealthCheckInterval,
+	// the fallback for hand-built snapshots that never went through config.Build.
+	DefaultHealthCheckIntervalMs = 300000
+	DefaultMaxIdleConnsPerHost   = 200
+	DefaultMaxConnsPerHost       = 400
+	DefaultTenantRPS             = 20.0
+	DefaultTenantMaxConcurrent   = 20
 )
 
 // pickInt returns *v if non-nil, else def.

@@ -81,6 +81,7 @@ func sanitizePublicSettings(src config.SettingsDTO) config.SettingsDTO {
 			KeyErrorAction:        u.KeyErrorAction,
 			KeyCooldownDurationMs: u.KeyCooldownDurationMs,
 			KeyErrorRules:         u.KeyErrorRules,
+			HealthCheckIntervalMs: u.HealthCheckIntervalMs,
 			AlwaysAvailable:       u.AlwaysAvailable,
 			Enabled:               u.Enabled,
 			EgressMode:            u.EgressMode,
@@ -980,6 +981,7 @@ func settingsDTOFromSnapshot(snap *domain.CatalogSnapshot) config.SettingsDTO {
 		// zero value. AlwaysAvailable is deliberately NOT emitted (see below).
 		keThreshold := u.KeyErrorThreshold
 		keCooldownMs := u.KeyCooldownDurationMs
+		hcIntervalMs := u.HealthCheckIntervalMs
 
 		settings.Upstreams = append(settings.Upstreams, config.UpstreamDTO{
 			Name:                    u.Name,
@@ -1006,6 +1008,7 @@ func settingsDTOFromSnapshot(snap *domain.CatalogSnapshot) config.SettingsDTO {
 			KeyCooldownDurationMs:   &keCooldownMs,
 			KeyErrorRules:           keyErrorRuleDTOsFromDomain(u.KeyErrorRules),
 			ProbeModel:              u.ProbeModel,
+			HealthCheckIntervalMs:   &hcIntervalMs,
 			EgressMode:              u.EgressMode,
 			ProxyURL:                u.ProxyURL,
 			SingboxOutboundTag:      u.SingboxOutboundTag,

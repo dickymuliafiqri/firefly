@@ -35,6 +35,9 @@ export function canonicalProtocol(proto: string | undefined | null): string {
       return 'antigravity';
     case 'opencode-go':
     case 'opencode_go':
+    case 'ocg':
+      return 'opencode-go';
+    case 'oc':
       return 'opencode';
     default:
       return p;
@@ -319,6 +322,9 @@ export interface KeyErrorRuleDTO {
   cooldown_duration_s?: number;
 }
 
+/** Default background health-probe cadence of an upstream: 5 minutes. */
+export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 300_000;
+
 export interface UpstreamDTO {
   name: string;
   protocol?: Protocol | string;
@@ -344,6 +350,8 @@ export interface UpstreamDTO {
   key_cooldown_duration_ms?: number | null;
   key_error_rules?: KeyErrorRuleDTO[] | null;
   probe_model?: string;
+  /** Background health probe cadence in ms. 0 disables probing for this upstream. */
+  health_check_interval_ms?: number | null;
   /**
    * Pins the upstream open: no key cooldown, no key revocation, no
    * consecutive-error action, and no circuit breaker for it. Absent means

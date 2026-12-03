@@ -20,7 +20,7 @@ export interface GeneralState {
 /**
  * Provider-managed endpoints of the protocols whose host is fixed by the
  * provider rather than chosen by the operator: OAuth-token protocols and
- * provider-hosted gateways (opencode, qoder). The adapter forwards the
+ * provider-hosted gateways (opencode, opencode-go, qoder). The adapter forwards the
  * credential to this host, so the value is not editable: the backend pins it
  * while building the catalog (see domain.OAuthManagedBaseURL), and the form
  * renders it read-only. Only `openai` and `anthropic` keep an operator-chosen
@@ -34,6 +34,7 @@ export const OAUTH_LOCKED_BASE_URLS: Record<string, string> = {
   "codebuddy-intl": "https://www.codebuddy.ai/v2",
   "grok-cli": "https://cli-chat-proxy.grok.com/v1",
   opencode: "https://opencode.ai/zen/v1",
+  "opencode-go": "https://opencode.ai/zen/go/v1",
   qoder: "https://api3.qoder.sh",
 };
 /**
@@ -132,7 +133,8 @@ export function GeneralTab({ state, isEdit, onChange }: GeneralTabProps) {
                 <option value="codebuddy-cn">codebuddy-cn</option>
                 <option value="codebuddy-intl">codebuddy-intl</option>
                 <option value="grok-cli">grok-cli</option>
-                <option value="opencode">opencode</option>
+                <option value="opencode">opencode (Zen)</option>
+                <option value="opencode-go">opencode-go (Go subscription)</option>
                 <option value="qoder">qoder</option>
                 {/* Fallback if current protocol is non-standard */}
                 {![
@@ -144,6 +146,7 @@ export function GeneralTab({ state, isEdit, onChange }: GeneralTabProps) {
                   "codebuddy-intl",
                   "grok-cli",
                   "opencode",
+                  "opencode-go",
                   "qoder",
                 ].includes(activeProtocol) && (
                   <option value={activeProtocol}>{activeProtocol}</option>

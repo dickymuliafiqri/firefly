@@ -9,7 +9,10 @@ import {
 } from "lucide-react";
 import { PageHeader } from "@/components/ui/PageHeader";
 import type { UpstreamDTO, CredentialKeyDTO } from "@/services/schema";
-import { sanitizeModelName } from "@/services/schema";
+import {
+  DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+  sanitizeModelName,
+} from "@/services/schema";
 import { findRegisteredRoute, uniquePublicName } from "@/services/schema";
 import { useHashRest, navigate } from "@/lib/router";
 import { useUiStore } from "@/state/store";
@@ -84,6 +87,12 @@ export function UpstreamEditorPage() {
   const [keyErrorRules, setKeyErrorRules] = useState<
     UpstreamDTO["key_error_rules"]
   >([]);
+  // Background health probe cadence. An omitted field defaults to 5 minutes
+  // on the server; the editor always sends the displayed value so an existing
+  // upstream's own setting round-trips unchanged.
+  const [healthCheckIntervalMs, setHealthCheckIntervalMs] = useState(
+    DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+  );
 
   // Populate data when editing. Depends on the resolved upstream entry (not the
   // whole settings view) so staging other collections — e.g. model routes from
@@ -123,6 +132,9 @@ export function UpstreamEditorPage() {
     });
 
     setProbeModel(target.probe_model ?? "");
+    setHealthCheckIntervalMs(
+      target.health_check_interval_ms ?? DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+    );
     setProviderId(target.provider_id ?? null);
     setKeyStrategy(
       (target.key_strategy as "round_robin" | "least_inflight") ??
@@ -365,6 +377,7 @@ export function UpstreamEditorPage() {
       max_idle_conns_per_host: existingTarget?.max_idle_conns_per_host,
       max_conns_per_host: existingTarget?.max_conns_per_host,
       probe_model: probeModel.trim() || undefined,
+      health_check_interval_ms: healthCheckIntervalMs,
       extra_headers:
         Object.keys(extraHeadersObj).length > 0 ? extraHeadersObj : undefined,
       key_error_action: keyErrorAction,
@@ -409,8 +422,10 @@ export function UpstreamEditorPage() {
   // upstream). Until then there is nothing to render but the default the server
   // will apply, mirrored here for display only: config.Build turns
   // AlwaysAvailable on for an upstream that has no credential of its own and
-  // speaks OpenCode — its key is the literal string 'public' and its quota
-  // follows the egress IP. The mirror never reaches the payload: an untouched
+  // speaks OpenCode Zen (protocol `opencode`) — its key is the literal string
+  // 'public' and its quota follows the egress IP. `opencode-go` is a separate,
+  // explicitly selected paid protocol and never gets that default. The mirror
+  // never reaches the payload: an untouched
   // switch stays `undefined` and the field is omitted, so the server keeps
   // deciding.
   const keylessOpenCode =
@@ -546,11 +561,13 @@ export function UpstreamEditorPage() {
 
       {activeTab === "resilience" && (
         <ResilienceTab
+          healthCheckIntervalMs={healthCheckIntervalMs}
           alwaysAvailable={alwaysAvailableEffective}
           keyErrorAction={keyErrorAction}
           keyErrorThreshold={keyErrorThreshold}
           keyCooldownDurationMs={keyCooldownDurationMs}
           keyErrorRules={keyErrorRules ?? []}
+          onHealthCheckIntervalChange={setHealthCheckIntervalMs}
           onAlwaysAvailableChange={setAlwaysAvailable}
           onActionChange={setKeyErrorAction}
           onThresholdChange={setKeyErrorThreshold}

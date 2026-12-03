@@ -8,28 +8,29 @@ import (
 
 // UpstreamRecord represents a row in the upstreams table.
 type UpstreamRecord struct {
-	ID                  int64             `json:"id"`
-	Name                string            `json:"name"`
-	Protocol            string            `json:"protocol"`
-	BaseURL             string            `json:"base_url"`
-	FallbackBaseURLs    []string          `json:"fallback_base_urls,omitempty"`
-	KeyStrategy         string            `json:"key_strategy"`
-	ProviderID          *int64            `json:"provider_id,omitempty"`
-	CredentialRef       string            `json:"credential_ref,omitempty"`
-	TimeoutMs           int               `json:"timeout_ms"`
-	IdleTimeoutMs       int               `json:"idle_timeout_ms"`
-	StreamIdleTimeoutMs int               `json:"stream_idle_timeout_ms"`
-	MaxIdleConnsPerHost int               `json:"max_idle_conns_per_host"`
-	MaxConnsPerHost     int               `json:"max_conns_per_host"`
-	ExtraHeaders        map[string]string `json:"extra_headers,omitempty"`
-	AllowInsecure       bool              `json:"allow_insecure"`
-	CredentialRPS       *float64          `json:"credential_rps,omitempty"`
-	CredentialMaxConcur *int              `json:"credential_max_concurrent,omitempty"`
-	KeyErrorThreshold   int               `json:"key_error_threshold,omitempty"`
-	KeyErrorAction      string            `json:"key_error_action,omitempty"`
-	KeyCooldownMs       int               `json:"key_cooldown_duration_ms,omitempty"`
-	KeyErrorRules       string            `json:"key_error_rules,omitempty"`
-	ProbeModel          string            `json:"probe_model,omitempty"`
+	ID                    int64             `json:"id"`
+	Name                  string            `json:"name"`
+	Protocol              string            `json:"protocol"`
+	BaseURL               string            `json:"base_url"`
+	FallbackBaseURLs      []string          `json:"fallback_base_urls,omitempty"`
+	KeyStrategy           string            `json:"key_strategy"`
+	ProviderID            *int64            `json:"provider_id,omitempty"`
+	CredentialRef         string            `json:"credential_ref,omitempty"`
+	TimeoutMs             int               `json:"timeout_ms"`
+	IdleTimeoutMs         int               `json:"idle_timeout_ms"`
+	StreamIdleTimeoutMs   int               `json:"stream_idle_timeout_ms"`
+	MaxIdleConnsPerHost   int               `json:"max_idle_conns_per_host"`
+	MaxConnsPerHost       int               `json:"max_conns_per_host"`
+	ExtraHeaders          map[string]string `json:"extra_headers,omitempty"`
+	AllowInsecure         bool              `json:"allow_insecure"`
+	CredentialRPS         *float64          `json:"credential_rps,omitempty"`
+	CredentialMaxConcur   *int              `json:"credential_max_concurrent,omitempty"`
+	KeyErrorThreshold     int               `json:"key_error_threshold,omitempty"`
+	KeyErrorAction        string            `json:"key_error_action,omitempty"`
+	KeyCooldownMs         int               `json:"key_cooldown_duration_ms,omitempty"`
+	KeyErrorRules         string            `json:"key_error_rules,omitempty"`
+	ProbeModel            string            `json:"probe_model,omitempty"`
+	HealthCheckIntervalMs int               `json:"health_check_interval_ms,omitempty"`
 	// AlwaysAvailable pins the upstream open: no key cooldown, no revocation, no
 	// threshold action, no circuit breaker (domain.Upstream.AlwaysAvailable).
 	AlwaysAvailable bool  `json:"always_available,omitempty"`

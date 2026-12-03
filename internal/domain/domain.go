@@ -613,6 +613,11 @@ type Upstream struct {
 	// When empty, health checks fall back to reachability checks or registered catalog models.
 	ProbeModel string
 
+	// HealthCheckIntervalMs is the background health-probe cadence of this
+	// upstream in milliseconds. config.Build resolves an absent DTO value to
+	// its 5-minute default; 0 disables background probing for this upstream.
+	HealthCheckIntervalMs int
+
 	// EgressMode defines the outbound transport routing for this upstream:
 	// "direct" (default host interface), "warp" (built-in Cloudflare WARP),
 	// "proxy" (custom HTTP/SOCKS5 proxy URL), or "singbox" (node selected
