@@ -383,6 +383,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 		}
 		out, _ = SanitizeTools(out)
 		out, _ = NormalizeReasoning(out)
+		out, _ = NormalizeToolMessages(out)
 		if isFree {
 			out = EnforceFreeSessionPayload(out)
 		}

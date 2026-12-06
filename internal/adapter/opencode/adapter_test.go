@@ -283,6 +283,48 @@ func TestAdapter_ForwardSanitizesReasoning(t *testing.T) {
 	assert.False(t, gjson.GetBytes(receivedBody, "reasoning").Exists())
 }
 
+// A tool result sent as content parts or an object reaches the upstream as a
+// string on the chat route too: an upstream that translates the conversation
+// into the Responses API otherwise turns it into a non-string
+// `function_call_output.output` and refuses the request.
+func TestAdapter_ForwardFlattensToolContent(t *testing.T) {
+	var receivedBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "mimo-v2.6-flash",
+	}
+	req := ports.ForwardRequest{
+		Method: http.MethodPost,
+		Path:   "/chat/completions",
+		BodyBytes: []byte(`{"model": "mimo-v2.6-flash", "messages": [
+			{"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+			{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "out"}]},
+			{"role": "tool", "tool_call_id": "call_2", "content": {"type": "text", "text": "obj"}}
+		]}`),
+	}
+
+	require.NoError(t, adapter.Forward(context.Background(), target, req, httptest.NewRecorder()))
+	var toolContents []gjson.Result
+	for _, msg := range gjson.GetBytes(receivedBody, "messages").Array() {
+		if msg.Get("role").String() == "tool" {
+			toolContents = append(toolContents, msg.Get("content"))
+		}
+	}
+	require.Len(t, toolContents, 2)
+	require.Equal(t, gjson.String, toolContents[0].Type)
+	assert.Equal(t, "out", toolContents[0].String())
+	require.Equal(t, gjson.String, toolContents[1].Type)
+	assert.Equal(t, "obj", toolContents[1].String())
+}
+
 func TestStripReasoning(t *testing.T) {
 	out, changed := StripReasoning([]byte(`{"model":"m","reasoning_effort":"high","reasoning":{"effort":"low"},"stream":true}`))
 	require.True(t, changed)
@@ -617,6 +659,23 @@ func TestTransformChatToResponses(t *testing.T) {
 		assert.JSONEq(t, `{"foo":"bar","type":"weird"}`, gjson.GetBytes(out, "input.4.output.2.text").String())
 		assert.Equal(t, gjson.String, gjson.GetBytes(out, "input.5.output").Type)
 		assert.Equal(t, "plain", gjson.GetBytes(out, "input.5.output").String())
+	})
+
+	t.Run("tool result content parts are flattened to a string", func(t *testing.T) {
+		body := []byte(`{
+			"model": "muse-spark-1.3",
+			"messages": [
+				{"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+				{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "line1"}, {"type": "text", "text": "line2"}]},
+				{"role": "tool", "tool_call_id": "call_2", "content": {"type": "text", "text": "object"}}
+			]
+		}`)
+
+		out, err := TransformChatToResponses(body, "muse-spark-1.3", false)
+		require.NoError(t, err)
+
+		assert.Equal(t, "line1\nline2", gjson.GetBytes(out, "input.1.output").String())
+		assert.Equal(t, "object", gjson.GetBytes(out, "input.2.output").String())
 	})
 }
 

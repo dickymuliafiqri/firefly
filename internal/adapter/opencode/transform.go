@@ -193,6 +193,67 @@ func StripReasoning(body []byte) ([]byte, bool) {
 	return out, !bytes.Equal(out, body)
 }
 
+// toolContentText flattens a tool result's content into plain text. Clients send
+// it as a string, a content-part array, or an object, and only the string form is
+// valid everywhere: an upstream that translates the conversation into the
+// Responses API turns the other shapes into `function_call_output.output` of the
+// same shape, which its schema rejects with
+// `input/5/output: must be string; input/5/output: must be array; ... anyOf`.
+func toolContentText(content gjson.Result) string {
+	switch {
+	case content.Type == gjson.String:
+		return content.String()
+	case content.IsArray():
+		parts := make([]string, 0, len(content.Array()))
+		for _, part := range content.Array() {
+			if part.Type == gjson.String {
+				parts = append(parts, part.String())
+				continue
+			}
+			if text := part.Get("text"); text.Type == gjson.String {
+				parts = append(parts, text.String())
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+		return content.Raw
+	case content.IsObject():
+		if text := content.Get("text"); text.Type == gjson.String {
+			return text.String()
+		}
+		return content.Raw
+	case content.Type == gjson.Null, !content.Exists():
+		return ""
+	default:
+		return content.String()
+	}
+}
+
+// NormalizeToolMessages flattens every tool message's content to a string, the
+// only shape that survives both the Chat Completions schema and any Responses
+// translation an upstream performs on top of it.
+func NormalizeToolMessages(body []byte) ([]byte, bool) {
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() {
+		return body, false
+	}
+	out := body
+	modified := false
+	for i, msg := range messages.Array() {
+		if msg.Get("role").String() != "tool" {
+			continue
+		}
+		content := msg.Get("content")
+		if content.Type == gjson.String {
+			continue
+		}
+		out, _ = sjson.SetBytes(out, fmt.Sprintf("messages.%d.content", i), toolContentText(content))
+		modified = true
+	}
+	return out, modified
+}
+
 // invalidReasoningMarker is the token OpenCode puts in a 400 body when its
 // validator refuses the reasoning field. The prose around it may be reworded, so
 // the marker is what is matched.
@@ -398,11 +459,10 @@ func TransformChatToResponses(body []byte, upstreamModel string, isFree bool) ([
 			// Handle tool response
 			if role == "tool" {
 				callID := msg.Get("tool_call_id").String()
-				outputStr := content.String()
 				inputs = append(inputs, map[string]any{
 					"type":    "function_call_output",
 					"call_id": callID,
-					"output":  outputStr,
+					"output":  toolContentText(content),
 				})
 				continue
 			}

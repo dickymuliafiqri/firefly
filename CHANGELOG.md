@@ -5,6 +5,13 @@ All notable changes to the Firefly project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.57.3] - 2026-12-06
+### Fixed
+- **Tool result content is flattened on the OpenCode chat route (`internal/adapter/opencode/`)**: a tool message whose `content` is a content-part array or an object is now reduced to plain text (`toolContentText` / `NormalizeToolMessages`) before the request leaves the gateway. An upstream that translates the conversation into the Responses API internally turned those shapes into a non-string `function_call_output.output` and refused the whole request with `input/N/output: must be string; input/N/output: must be array; input/N/output: must match a schema in anyOf` — the same class of failure the Responses route already guards against, but on the `/chat/completions` path, which is where non-Responses models such as `subq-savant-1.4-free` are sent. `TransformChatToResponses` uses the same helper for its converted tool results instead of JSON-stringifying a content array.
+
+### Docs/version
+- `frontend/package.json` bumped to `1.57.3`; release tag `v1.57.3`.
+
 ## [1.57.2] - 2026-12-06
 ### Fixed
 - **OpenCode Responses payload hardening (`internal/adapter/opencode/`)**:
