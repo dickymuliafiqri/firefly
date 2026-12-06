@@ -308,6 +308,8 @@ func TestAdapter_ForwardFlattensToolContent(t *testing.T) {
 			{"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
 			{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "out"}]},
 			{"role": "tool", "tool_call_id": "call_2", "content": {"type": "text", "text": "obj"}}
+		], "input": [
+			{"type": "function_call_output", "call_id": "call_9", "output": {"type": "text", "text": "x"}}
 		]}`),
 	}
 
@@ -323,6 +325,11 @@ func TestAdapter_ForwardFlattensToolContent(t *testing.T) {
 	assert.Equal(t, "out", toolContents[0].String())
 	require.Equal(t, gjson.String, toolContents[1].Type)
 	assert.Equal(t, "obj", toolContents[1].String())
+
+	// A Responses-shaped `input` array forwarded on the chat route is
+	// normalized too.
+	require.Equal(t, gjson.String, gjson.GetBytes(receivedBody, "input.0.output").Type)
+	assert.JSONEq(t, `{"type":"text","text":"x"}`, gjson.GetBytes(receivedBody, "input.0.output").String())
 }
 
 func TestStripReasoning(t *testing.T) {
@@ -468,6 +475,110 @@ func TestAdapter_RetriesWithoutReasoningOnResponsesRefusal(t *testing.T) {
 
 // A 400 that is not the reasoning refusal is the client's own mistake and must
 // reach it unchanged, with no second attempt billed to the upstream.
+// The Responses translation behind some OpenCode models refuses the request as
+// soon as the assistant history carries tool_calls, because it builds a
+// function_call_output whose output is not a string or content array. The retry
+// flattens the call/result history into text so the conversation can continue.
+func TestAdapter_RetriesWithFlattenedToolHistory(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		if gjson.GetBytes(body, "messages.#(tool_calls)").Exists() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Upstream request failed: [validation_error] Validation failed: input/2/output: must be string; input/2/output: must be array; input/2/output: must match a schema in anyOf","type":"server_error","param":null,"code":"upstream_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "mimo-v2.6-flash",
+	}
+	req := ports.ForwardRequest{
+		Method: http.MethodPost,
+		Path:   "/chat/completions",
+		BodyBytes: []byte(`{"model":"mimo-v2.6-flash","messages":[
+			{"role":"user","content":"hi"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]},
+			{"role":"tool","tool_call_id":"call_1","content":"hi"}
+		]}`),
+	}
+
+	rec := httptest.NewRecorder()
+	require.NoError(t, adapter.Forward(context.Background(), target, req, rec))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "ok")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 2, "the refused request is retried exactly once")
+
+	firstCall := gjson.Result{}
+	for _, msg := range gjson.GetBytes(bodies[0], "messages").Array() {
+		if msg.Get("tool_calls").Exists() {
+			firstCall = msg
+		}
+	}
+	require.True(t, firstCall.Exists(), "the first attempt carried the tool call")
+
+	var flattened, result gjson.Result
+	for _, msg := range gjson.GetBytes(bodies[1], "messages").Array() {
+		if msg.Get("tool_calls").Exists() {
+			t.Fatalf("the retry must not carry tool_calls: %s", msg.Raw)
+		}
+		if strings.Contains(msg.Get("content").String(), "[tool call bash]") {
+			flattened = msg
+		}
+		if strings.Contains(msg.Get("content").String(), "Tool result (bash)") {
+			result = msg
+		}
+	}
+	require.True(t, flattened.Exists())
+	assert.Equal(t, "assistant", flattened.Get("role").String())
+	require.True(t, result.Exists())
+	assert.Equal(t, "user", result.Get("role").String())
+}
+
+func TestFlattenToolHistory(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[
+		{"role":"system","content":"sys"},
+		{"role":"user","content":"run it"},
+		{"role":"assistant","content":"calling","tool_calls":[
+			{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}},
+			{"id":"call_2","type":"function","function":{"name":"read","arguments":"{}"}}
+		]},
+		{"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"file.txt"}]},
+		{"role":"tool","tool_call_id":"call_2","content":"data"}
+	]}`)
+
+	out, changed := FlattenToolHistory(body)
+	require.True(t, changed)
+	assert.False(t, gjson.GetBytes(out, "messages.2.tool_calls").Exists())
+	assert.Equal(t, "calling\n[tool call bash] {\"command\":\"ls\"}\n[tool call read] {}", gjson.GetBytes(out, "messages.2.content").String())
+	assert.Equal(t, "user", gjson.GetBytes(out, "messages.3.role").String())
+	assert.Equal(t, "Tool result (bash): file.txt", gjson.GetBytes(out, "messages.3.content").String())
+	assert.False(t, gjson.GetBytes(out, "messages.3.tool_call_id").Exists())
+	assert.Equal(t, "Tool result (read): data", gjson.GetBytes(out, "messages.4.content").String())
+	assert.Equal(t, "sys", gjson.GetBytes(out, "messages.0.content").String())
+
+	_, changed = FlattenToolHistory([]byte(`{"messages":[{"role":"user","content":"hi"}]}`))
+	assert.False(t, changed)
+}
+
+func TestIsResponsesToolOutputError(t *testing.T) {
+	assert.True(t, IsResponsesToolOutputError([]byte(`{"error":{"message":"Upstream request failed: [validation_error] Validation failed: input/2/output: must be string; input/2/output: must be array; input/2/output: must match a schema in anyOf","type":"server_error"}}`)))
+	assert.False(t, IsResponsesToolOutputError([]byte(`{"error":{"message":"[validation_error] Validation failed: input/2/name: must be string"}}`)))
+	assert.False(t, IsResponsesToolOutputError([]byte(`{"error":{"message":"rate limit exceeded"}}`)))
+}
+
 func TestAdapter_DoesNotRetryOtherBadRequests(t *testing.T) {
 	var mu sync.Mutex
 	var calls int

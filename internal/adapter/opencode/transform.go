@@ -79,6 +79,30 @@ func SanitizeTools(body []byte) ([]byte, bool) {
 	return out, modified
 }
 
+// NormalizeInputItems applies the same output normalization to an `input` array
+// a Responses-speaking client sends to the chat route. The chat payload itself
+// is built from `messages`, but the raw `input` is forwarded untouched, so an
+// upstream that reads it would still see an object tool output.
+func NormalizeInputItems(body []byte) ([]byte, bool) {
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return body, false
+	}
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(input.Raw), &items); err != nil {
+		return body, false
+	}
+	normalized, err := json.Marshal(normalizeResponsesInputs(items))
+	if err != nil {
+		return body, false
+	}
+	out, err := sjson.SetRawBytes(body, "input", normalized)
+	if err != nil {
+		return body, false
+	}
+	return out, !bytes.Equal(out, body)
+}
+
 // reasoningParams is the sanitized form of whatever a client called "reasoning".
 type reasoningParams struct {
 	effort     string
@@ -252,6 +276,74 @@ func NormalizeToolMessages(body []byte) ([]byte, bool) {
 		modified = true
 	}
 	return out, modified
+}
+
+// FlattenToolHistory rewrites assistant tool calls into text and the matching
+// tool results into user messages. It backs the one-shot retry for an upstream
+// whose chat-to-Responses translation emits a `function_call_output` with a
+// non-string output for every assistant `tool_calls` entry, which refuses the
+// whole request with
+//
+//	input/2/output: must be string; input/2/output: must be array;
+//	input/2/output: must match a schema in anyOf
+//
+// The model still receives the tools and the call/result text, and its new
+// tool calls are unaffected (they are produced, not replayed), so only the
+// history's wire shape changes.
+func FlattenToolHistory(body []byte) ([]byte, bool) {
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() {
+		return body, false
+	}
+	out := body
+	modified := false
+	names := make(map[string]string)
+	for i, msg := range messages.Array() {
+		switch msg.Get("role").String() {
+		case "assistant":
+			calls := msg.Get("tool_calls")
+			if !calls.IsArray() || len(calls.Array()) == 0 {
+				continue
+			}
+			var lines []string
+			if text := strings.TrimSpace(toolContentText(msg.Get("content"))); text != "" {
+				lines = append(lines, text)
+			}
+			for _, call := range calls.Array() {
+				name := call.Get("function.name").String()
+				args := call.Get("function.arguments").String()
+				if name == "" {
+					name = call.Get("custom.name").String()
+					args = call.Get("custom.input").String()
+				}
+				names[call.Get("id").String()] = name
+				lines = append(lines, fmt.Sprintf("[tool call %s] %s", name, args))
+			}
+			out, _ = sjson.SetBytes(out, fmt.Sprintf("messages.%d.content", i), strings.Join(lines, "\n"))
+			out, _ = sjson.DeleteBytes(out, fmt.Sprintf("messages.%d.tool_calls", i))
+			modified = true
+		case "tool":
+			label := "Tool result"
+			if name := names[msg.Get("tool_call_id").String()]; name != "" {
+				label = "Tool result (" + name + ")"
+			}
+			out, _ = sjson.SetBytes(out, fmt.Sprintf("messages.%d.role", i), "user")
+			out, _ = sjson.SetBytes(out, fmt.Sprintf("messages.%d.content", i), label+": "+toolContentText(msg.Get("content")))
+			out, _ = sjson.DeleteBytes(out, fmt.Sprintf("messages.%d.tool_call_id", i))
+			modified = true
+		}
+	}
+	return out, modified
+}
+
+// IsResponsesToolOutputError reports whether an upstream error body is the
+// Responses translation refusing a tool output whose shape it could not build
+// from the chat history. Only that exact validation message is matched: any
+// other 400 stays the client's own error.
+func IsResponsesToolOutputError(body []byte) bool {
+	return bytes.Contains(body, []byte("validation_error")) &&
+		bytes.Contains(body, []byte("/output: must be string")) &&
+		bytes.Contains(body, []byte("anyOf"))
 }
 
 // invalidReasoningMarker is the token OpenCode puts in a 400 body when its

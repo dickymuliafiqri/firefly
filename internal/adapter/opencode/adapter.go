@@ -297,41 +297,53 @@ func buildEndpointURL(u *domain.Upstream, isResponses, isMessages bool) string {
 	return base + "/chat/completions"
 }
 
-// retryWithoutReasoning re-sends a refused request without its reasoning fields
-// and returns the replacement response. It returns the original response — with
-// its body restored, since the refusal had to be read to be recognized — when
-// the answer was not a reasoning refusal, the request carried no
-// reasoning to drop, or the retry itself failed; the caller then reports exactly
+// retryOnRefusal re-sends a refused request after dropping or reshaping what the
+// upstream said it cannot represent, and returns the replacement response. At
+// most two retries run: the reasoning fields are dropped for a reasoning
+// refusal, and the tool history is flattened for the Responses translation's
+// tool-output refusal (see FlattenToolHistory). It returns the current response
+// unchanged when the answer is not one of those refusals, when nothing was left
+// to reshape, or when the retry itself failed; the caller then reports exactly
 // what the upstream said.
-func (a *Adapter) retryWithoutReasoning(ctx context.Context, u *domain.Upstream, orig *http.Request, resp *http.Response, body []byte) *http.Response {
-	buf, _ := openai.RelayBuffered(resp.Body, a.maxBytes())
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(buf))
+func (a *Adapter) retryOnRefusal(ctx context.Context, u *domain.Upstream, orig *http.Request, resp *http.Response, body []byte) *http.Response {
+	current := resp
+	currentBody := body
+	for range 2 {
+		buf, _ := openai.RelayBuffered(current.Body, a.maxBytes())
+		_, _ = io.Copy(io.Discard, current.Body)
+		_ = current.Body.Close()
+		current.Body = io.NopCloser(bytes.NewReader(buf))
 
-	if !IsInvalidReasoningError(buf) {
-		return resp
-	}
-	retryBody, ok := StripReasoning(body)
-	if !ok {
-		return resp
-	}
+		var next []byte
+		var ok bool
+		switch {
+		case IsInvalidReasoningError(buf):
+			next, ok = StripReasoning(currentBody)
+		case IsResponsesToolOutputError(buf):
+			next, ok = FlattenToolHistory(currentBody)
+		}
+		if !ok {
+			break
+		}
 
-	retryReq := orig.Clone(ctx)
-	retryReq.Body = io.NopCloser(bytes.NewReader(retryBody))
-	retryReq.ContentLength = int64(len(retryBody))
-	retryReq.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(retryBody)), nil
-	}
+		retryReq := orig.Clone(ctx)
+		retryReq.Body = io.NopCloser(bytes.NewReader(next))
+		retryReq.ContentLength = int64(len(next))
+		retryReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(next)), nil
+		}
 
-	retryResp, err := a.pool.Client(u).Do(retryReq)
-	if err != nil {
-		a.logger.Warn("opencode: reasoning-free retry failed", "upstream", u.Name, "error", err)
-		return resp
+		retryResp, err := a.pool.Client(u).Do(retryReq)
+		if err != nil {
+			a.logger.Warn("opencode: refusal retry failed", "upstream", u.Name, "error", err)
+			break
+		}
+		a.logger.Info("opencode: upstream refused part of the request, retried without it",
+			"upstream", u.Name, "status", retryResp.StatusCode)
+		current = retryResp
+		currentBody = next
 	}
-	a.logger.Info("opencode: upstream refused the reasoning field, retried without it",
-		"upstream", u.Name, "status", retryResp.StatusCode)
-	return retryResp
+	return current
 }
 
 func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.ForwardRequest, t *domain.Target, body []byte, w http.ResponseWriter) attemptResult {
@@ -384,6 +396,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 		out, _ = SanitizeTools(out)
 		out, _ = NormalizeReasoning(out)
 		out, _ = NormalizeToolMessages(out)
+		out, _ = NormalizeInputItems(out)
 		if isFree {
 			out = EnforceFreeSessionPayload(out)
 		}
@@ -469,7 +482,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 	// fields and the answer arrives either way. A 400 is refused before
 	// generation, so the second attempt costs no tokens.
 	if resp.StatusCode == http.StatusBadRequest {
-		resp = a.retryWithoutReasoning(ctx, u, httpReq, resp, outboundBody)
+		resp = a.retryOnRefusal(ctx, u, httpReq, resp, outboundBody)
 	}
 
 	defer func() {
