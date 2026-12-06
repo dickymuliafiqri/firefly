@@ -243,6 +243,11 @@ func TestTransformChatToResponses_SanitizesReasoning(t *testing.T) {
 	out, err = TransformChatToResponses(req(`, "reasoning_effort": "ultra"`), model, false)
 	require.NoError(t, err)
 	assert.Equal(t, "xhigh", gjson.GetBytes(out, "reasoning.effort").String())
+
+	// The Responses schema accepts only "auto" as a summary value.
+	out, err = TransformChatToResponses(req(`, "reasoning": {"summary": "concise"}`), model, false)
+	require.NoError(t, err)
+	assert.Equal(t, "auto", gjson.GetBytes(out, "reasoning.summary").String())
 }
 
 func TestAdapter_ForwardSanitizesReasoning(t *testing.T) {
@@ -295,9 +300,15 @@ func TestIsInvalidReasoningError(t *testing.T) {
 	// A model that declares no reasoning member answers with the decoder's
 	// unknown-field error instead of the validator's message.
 	assert.True(t, IsInvalidReasoningError([]byte(`{"param":"reasoning","type":"invalid_request_error","message":"Upstream request failed: [unknown_parameter] invalid request body: json: unknown field \"reasoning\""}`)))
+	// The Responses endpoint reports the field as unrepresentable rather than
+	// invalid: it has no equivalent option on that destination.
+	assert.True(t, IsInvalidReasoningError([]byte(`{"type":"invalid_request_error","message":"reasoning: cannot be represented by openai-responses; use scoped provider_options when the destination has an equivalent option"}`)))
 	// An unknown parameter on any other field is the client's own mistake and
 	// must keep its error.
 	assert.False(t, IsInvalidReasoningError([]byte(`{"param":"temperature","type":"invalid_request_error","message":"Upstream request failed: [unknown_parameter] invalid request body: json: unknown field \"temperature\""}`)))
+	// The same unrepresentable wording about another field is not a reasoning
+	// refusal either.
+	assert.False(t, IsInvalidReasoningError([]byte(`{"type":"invalid_request_error","message":"temperature: cannot be represented by openai-responses"}`)))
 	assert.False(t, IsInvalidReasoningError([]byte(`{"error":{"message":"rate limit exceeded"}}`)))
 	assert.False(t, IsInvalidReasoningError(nil))
 }
@@ -367,6 +378,50 @@ func TestAdapter_RetriesWithoutReasoningOnRefusal(t *testing.T) {
 			assert.False(t, gjson.GetBytes(bodies[1], "reasoning_effort").Exists())
 		})
 	}
+}
+
+// The Responses endpoint refuses the reasoning directive with a third dialect:
+// the field cannot be represented on that destination at all. The retry must
+// fire there too, dropping the reasoning member of the Responses payload.
+func TestAdapter_RetriesWithoutReasoningOnResponsesRefusal(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		if gjson.GetBytes(body, "reasoning").Exists() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"invalid_request_error","message":"reasoning: cannot be represented by openai-responses; use scoped provider_options when the destination has an equivalent option"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "muse-spark-1.2-contributor",
+	}
+	req := ports.ForwardRequest{
+		Method:    http.MethodPost,
+		Path:      "/chat/completions",
+		BodyBytes: []byte(`{"model":"muse-spark-1.2-contributor","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`),
+	}
+
+	rec := httptest.NewRecorder()
+	require.NoError(t, adapter.Forward(context.Background(), target, req, rec))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "ok")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 2, "the refused request is retried exactly once")
+	assert.True(t, gjson.GetBytes(bodies[0], "reasoning").Exists(), "the first attempt carried the sanitized reasoning")
+	assert.False(t, gjson.GetBytes(bodies[1], "reasoning").Exists())
 }
 
 // A 400 that is not the reasoning refusal is the client's own mistake and must
@@ -526,6 +581,42 @@ func TestTransformChatToResponses(t *testing.T) {
 		// 4. Tool output
 		assert.Equal(t, "function_call_output", inputs[3].Get("type").String())
 		assert.Equal(t, "call_123", inputs[3].Get("call_id").String())
+	})
+
+	// A client that already speaks the Responses API has its input items copied
+	// verbatim, so a tool result whose output is an object (or null) reached the
+	// upstream unchanged and the whole request was refused with
+	// `input/6/output: must be string; ... must match a schema in anyOf`.
+	t.Run("coerces non-string tool output from a client input array", func(t *testing.T) {
+		body := []byte(`{
+			"model": "muse-spark-1.2-contributor",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+				{"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_1", "output": {"type": "text", "text": "done"}},
+				{"type": "function_call_output", "call_id": "call_2", "output": null},
+				{"type": "function_call_output", "call_id": "call_3", "output": [{"type": "text", "text": "mapped"}, {"type": "input_image", "image_url": "data:image/png;base64,AA"}, {"type": "weird", "foo": "bar"}]},
+				{"type": "function_call_output", "call_id": "call_4", "output": "plain"}
+			]
+		}`)
+
+		out, err := TransformChatToResponses(body, "muse-spark-1.2-contributor", false)
+		require.NoError(t, err)
+
+		assert.Equal(t, gjson.String, gjson.GetBytes(out, "input.2.output").Type)
+		assert.JSONEq(t, `{"type":"text","text":"done"}`, gjson.GetBytes(out, "input.2.output").String())
+		assert.Equal(t, gjson.String, gjson.GetBytes(out, "input.3.output").Type)
+		assert.Equal(t, "", gjson.GetBytes(out, "input.3.output").String())
+		// Array elements are restricted to the same union OpenCode's client
+		// builds: text spellings become input_text and unknown parts are folded
+		// into text, so no element can fail the schema on its own.
+		assert.Equal(t, "input_text", gjson.GetBytes(out, "input.4.output.0.type").String())
+		assert.Equal(t, "mapped", gjson.GetBytes(out, "input.4.output.0.text").String())
+		assert.Equal(t, "input_image", gjson.GetBytes(out, "input.4.output.1.type").String())
+		assert.Equal(t, "input_text", gjson.GetBytes(out, "input.4.output.2.type").String())
+		assert.JSONEq(t, `{"foo":"bar","type":"weird"}`, gjson.GetBytes(out, "input.4.output.2.text").String())
+		assert.Equal(t, gjson.String, gjson.GetBytes(out, "input.5.output").Type)
+		assert.Equal(t, "plain", gjson.GetBytes(out, "input.5.output").String())
 	})
 }
 

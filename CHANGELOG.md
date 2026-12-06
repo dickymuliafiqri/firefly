@@ -5,6 +5,16 @@ All notable changes to the Firefly project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.57.2] - 2026-12-06
+### Fixed
+- **OpenCode Responses payload hardening (`internal/adapter/opencode/`)**:
+  - The reasoning refusal is now recognized in its Responses-API dialect too. Besides `[invalid_reasoning]` and `[unknown_parameter] … "reasoning"`, an upstream `400 reasoning: cannot be represented by openai-responses; use scoped provider_options …` triggers the existing one-shot retry that resends the request without the reasoning fields instead of surfacing the 400. A model that cannot represent reasoning still answers; models that accept it are untouched.
+  - `function_call_output.output` (and every other `*_output` item) is normalized to the shape the Responses schema accepts: an object becomes its JSON text, `null` becomes an empty string, and content-array elements are restricted to `input_text` / `input_image` (text spellings are rewritten, unknown parts are folded into `input_text`). This covers both tool results converted from `messages` and items a Responses-speaking client passes through verbatim, which previously failed with `input/6/output: must be string; … must match a schema in anyOf`.
+  - `reasoning.summary` is clamped to `"auto"` on the Responses route, the only value its schema accepts.
+
+### Docs/version
+- `frontend/package.json` bumped to `1.57.2`; release tag `v1.57.2`.
+
 ## [1.57.1] - 2026-12-03
 ### Fixed
 - **Dependency security updates**: bumped the indirect `github.com/insomniacslk/dhcp` to the patched pseudo-version (GHSA-jp3c-6v3g-mpxv) and the frontend Vite lockfiles (`bun.lock`, `package-lock.json`) to `6.4.6` (GHSA-8g5g-mxqh-grgj). Undici is already at `8.11.2` in both lockfiles, above every patched version in the remaining advisories.

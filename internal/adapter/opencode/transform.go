@@ -209,11 +209,23 @@ const invalidReasoningMarker = "invalid_reasoning"
 // second dialect too.
 const unknownParameterMarker = "unknown_parameter"
 
+// unrepresentableReasoningMarker is the token the Responses endpoint puts in a
+// 400 body when it cannot express a reasoning directive the client sent:
+//
+//	reasoning: cannot be represented by openai-responses; use scoped
+//	provider_options when the destination has an equivalent option
+//
+// The field is not invalid, it simply has no Responses-API equivalent on this
+// model, which is the same situation as the two dialects above: the thinking
+// level is a hint, so the request is worth one more attempt without it.
+const unrepresentableReasoningMarker = "cannot be represented by openai-responses"
+
 // IsInvalidReasoningError reports whether an upstream error body is a refusal of
-// the reasoning field. Two dialects say it: OpenCode's `[invalid_reasoning]`
-// validation error and an `[unknown_parameter]` rejection naming `reasoning`.
-// Both mean the client asked for a thinking level this model cannot express, so
-// both are answered by the retry that drops the field and asks again.
+// the reasoning field. Three dialects say it: OpenCode's `[invalid_reasoning]`
+// validation error, an `[unknown_parameter]` rejection naming `reasoning`, and
+// the Responses endpoint's "cannot be represented by openai-responses". All mean
+// the client asked for a thinking level this model cannot express, so all are
+// answered by the retry that drops the field and asks again.
 func IsInvalidReasoningError(body []byte) bool {
 	if bytes.Contains(body, []byte(invalidReasoningMarker)) {
 		return true
@@ -221,8 +233,14 @@ func IsInvalidReasoningError(body []byte) bool {
 	// Both halves are required: an unknown parameter on any other field — or a
 	// complaint that does not name reasoning — is the client's own mistake and
 	// must keep its error rather than have the request silently re-sent.
-	return bytes.Contains(body, []byte(unknownParameterMarker)) &&
-		bytes.Contains(body, []byte(`"reasoning"`))
+	if bytes.Contains(body, []byte(unknownParameterMarker)) &&
+		bytes.Contains(body, []byte(`"reasoning"`)) {
+		return true
+	}
+	// Same rule for the Responses dialect: the message leads with the field name,
+	// so requiring it keeps a refusal about another field from being retried.
+	return bytes.Contains(body, []byte(unrepresentableReasoningMarker)) &&
+		bytes.Contains(body, []byte("reasoning"))
 }
 
 // normalizeEffort lowercases an effort value and maps the aliases callers derive
@@ -237,7 +255,9 @@ func normalizeEffort(effort string) string {
 
 // responsesReasoning copies a sanitized reasoning object into the Responses API
 // payload. The two endpoints do not name every effort level the same way: what
-// Chat Completions accepts as "max" (an "ultra" request) is "xhigh" there.
+// Chat Completions accepts as "max" (an "ultra" request) is "xhigh" there. The
+// Responses schema also accepts only "auto" as a summary value, so any other
+// client spelling is clamped instead of relayed into a 400.
 func responsesReasoning(r gjson.Result) map[string]any {
 	out := make(map[string]any, 5)
 	for key, value := range r.Map() {
@@ -245,6 +265,82 @@ func responsesReasoning(r gjson.Result) map[string]any {
 	}
 	if effort, ok := out["effort"].(string); ok && (effort == "max" || effort == "ultra") {
 		out["effort"] = "xhigh"
+	}
+	if _, ok := out["summary"]; ok {
+		out["summary"] = "auto"
+	}
+	return out
+}
+
+// normalizeResponsesInputs coerces the `output` of every tool-result item into
+// a shape the Responses schema accepts. A client that already speaks the
+// Responses API has its `input` items copied verbatim, and some agents send a
+// tool result whose `output` is an object (or null) instead of the string or
+// content array the schema allows. The upstream then refuses the whole request
+// with
+//
+//	input/6/output: must be string; input/6/output: must be array;
+//	input/6/output: must match a schema in anyOf
+//
+// The output is a diagnostic for the model either way, so an object is kept as
+// its JSON text rather than dropped.
+func normalizeResponsesInputs(items []map[string]any) []map[string]any {
+	for _, item := range items {
+		typ, _ := item["type"].(string)
+		if !strings.HasSuffix(typ, "_output") {
+			continue
+		}
+		switch out := item["output"].(type) {
+		case nil:
+			item["output"] = ""
+		case string:
+			// Already one of the accepted shapes.
+		case []any:
+			item["output"] = normalizeOutputParts(out)
+		default:
+			if b, err := json.Marshal(out); err == nil {
+				item["output"] = string(b)
+			} else {
+				item["output"] = fmt.Sprint(out)
+			}
+		}
+	}
+	return items
+}
+
+// normalizeOutputParts keeps only the content parts the Responses schema accepts
+// inside a tool result (`input_text`, `input_image`). OpenCode's own client
+// builds exactly that union, rewriting text spellings and folding everything
+// else into text, so an element can never fail the schema on its own.
+func normalizeOutputParts(parts []any) []any {
+	out := make([]any, 0, len(parts))
+	for _, part := range parts {
+		m, ok := part.(map[string]any)
+		if !ok {
+			out = append(out, map[string]any{"type": "input_text", "text": fmt.Sprint(part)})
+			continue
+		}
+		typ, _ := m["type"].(string)
+		switch typ {
+		case "input_text":
+			if text, ok := m["text"].(string); ok {
+				out = append(out, map[string]any{"type": "input_text", "text": text})
+			}
+		case "input_image":
+			if url, ok := m["image_url"].(string); ok && url != "" {
+				out = append(out, map[string]any{"type": "input_image", "image_url": url})
+			}
+		case "text", "output_text":
+			if text, ok := m["text"].(string); ok {
+				out = append(out, map[string]any{"type": "input_text", "text": text})
+			}
+		default:
+			if text, ok := m["text"].(string); ok {
+				out = append(out, map[string]any{"type": "input_text", "text": text})
+			} else if b, err := json.Marshal(m); err == nil {
+				out = append(out, map[string]any{"type": "input_text", "text": string(b)})
+			}
+		}
 	}
 	return out
 }
@@ -407,6 +503,8 @@ func TransformChatToResponses(body []byte, upstreamModel string, isFree bool) ([
 			},
 		})
 	}
+
+	inputs = normalizeResponsesInputs(inputs)
 
 	payload := map[string]any{
 		"model":  upstreamModel,
