@@ -579,6 +579,210 @@ func TestIsResponsesToolOutputError(t *testing.T) {
 	assert.False(t, IsResponsesToolOutputError([]byte(`{"error":{"message":"rate limit exceeded"}}`)))
 }
 
+func TestParseTextToolCalls(t *testing.T) {
+	allowed := map[string]bool{"terminal": true, "bash": true}
+
+	t.Run("single line hermes style call", func(t *testing.T) {
+		prose, calls, ok := ParseTextToolCalls(`[tool call terminal] {"command":"ls -la"}`, allowed)
+		require.True(t, ok)
+		assert.Equal(t, "", prose)
+		require.Len(t, calls, 1)
+		assert.Equal(t, "terminal", calls[0].Name)
+		assert.Equal(t, `{"command":"ls -la"}`, calls[0].Arguments)
+	})
+
+	t.Run("prose around the call is preserved", func(t *testing.T) {
+		prose, calls, ok := ParseTextToolCalls("Checking now.\n[tool call bash] {\"command\":\"pwd\"}\n", allowed)
+		require.True(t, ok)
+		assert.Equal(t, "Checking now.", prose)
+		require.Len(t, calls, 1)
+	})
+
+	t.Run("multi-line arguments", func(t *testing.T) {
+		content := "[tool call bash] {\n  \"command\": \"echo hi\"\n}"
+		_, calls, ok := ParseTextToolCalls(content, allowed)
+		require.True(t, ok)
+		require.Len(t, calls, 1)
+		assert.True(t, gjson.Valid(calls[0].Arguments))
+		assert.Equal(t, "echo hi", gjson.Get(calls[0].Arguments, "command").String())
+	})
+
+	t.Run("two calls", func(t *testing.T) {
+		content := "[tool call bash] {\"command\":\"ls\"}\n[tool call terminal] {\"command\":\"pwd\"}"
+		_, calls, ok := ParseTextToolCalls(content, allowed)
+		require.True(t, ok)
+		require.Len(t, calls, 2)
+		assert.Equal(t, "bash", calls[0].Name)
+		assert.Equal(t, "terminal", calls[1].Name)
+	})
+
+	t.Run("unknown tool is not converted", func(t *testing.T) {
+		_, _, ok := ParseTextToolCalls(`[tool call rm_all] {}`, allowed)
+		assert.False(t, ok)
+	})
+
+	t.Run("truncated arguments are not converted", func(t *testing.T) {
+		_, _, ok := ParseTextToolCalls(`[tool call bash] {"command":"ls"`, allowed)
+		assert.False(t, ok)
+	})
+
+	t.Run("a mention mid-sentence is not a call", func(t *testing.T) {
+		_, _, ok := ParseTextToolCalls(`Use [tool call bash] {"command":"ls"} to list files.`, allowed)
+		assert.False(t, ok)
+	})
+
+	t.Run("ordinary prose is not converted", func(t *testing.T) {
+		_, _, ok := ParseTextToolCalls("All done, here is the summary.", allowed)
+		assert.False(t, ok)
+	})
+}
+
+// After a flattened-history retry the backend may answer with the flattened
+// format itself (`[tool call bash] {...}` as plain content) instead of a
+// native tool call. Streaming clients must receive that as a real tool call,
+// or the agent loop ends on the text and never executes anything.
+func TestAdapter_ConvertsTextualToolCallAfterFlattenedRetryStreaming(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		if gjson.GetBytes(body, "messages.#(tool_calls)").Exists() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Upstream request failed: [validation_error] Validation failed: input/2/output: must be string; input/2/output: must be array; input/2/output: must match a schema in anyOf","type":"server_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"[tool call bash] {\\\"comm\"},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"and\\\":\\\"echo hi\\\"}\"},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "mimo-v2.6-flash",
+	}
+	req := ports.ForwardRequest{
+		Method: http.MethodPost,
+		Path:   "/chat/completions",
+		Stream: true,
+		BodyBytes: []byte(`{"model":"mimo-v2.6-flash","stream":true,"tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}],"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]},
+			{"role":"tool","tool_call_id":"call_1","content":"hi"}
+		]}`),
+	}
+
+	rec := httptest.NewRecorder()
+	require.NoError(t, adapter.Forward(context.Background(), target, req, rec))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 2, "the refused request is retried exactly once")
+
+	var (
+		callName, callArgs, callID, finish string
+		contentText                        string
+	)
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" || !gjson.Valid(data) {
+			continue
+		}
+		chunk := gjson.Parse(data)
+		delta := chunk.Get("choices.0.delta")
+		contentText += delta.Get("content").String()
+		if tcs := delta.Get("tool_calls"); tcs.Exists() {
+			callID = tcs.Array()[0].Get("id").String()
+			callName = tcs.Array()[0].Get("function.name").String()
+			callArgs += tcs.Array()[0].Get("function.arguments").String()
+		}
+		if fr := chunk.Get("choices.0.finish_reason").String(); fr != "" {
+			finish = fr
+		}
+	}
+	assert.NotContains(t, contentText, "[tool call", "the textual call must not reach the client as content")
+	assert.Equal(t, "bash", callName)
+	assert.Equal(t, `{"command":"echo hi"}`, callArgs)
+	assert.NotEmpty(t, callID, "the converted call needs an id the client can answer to")
+	assert.Equal(t, "tool_calls", finish)
+}
+
+// A backend that writes its tool calls as text on the chat route does so on
+// the first turn too (no history to flatten). The non-streaming reply is
+// already buffered, so it is converted as well.
+func TestAdapter_ConvertsTextualToolCallNonStreaming(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"mimo-v2.6-flash","choices":[{"index":0,"message":{"role":"assistant","content":"[tool call terminal] {\"command\":\"ls\"}"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "mimo-v2.6-flash",
+	}
+	req := ports.ForwardRequest{
+		Method:    http.MethodPost,
+		Path:      "/chat/completions",
+		BodyBytes: []byte(`{"model":"mimo-v2.6-flash","tools":[{"type":"function","function":{"name":"terminal","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}],"messages":[{"role":"user","content":"list files"}]}`),
+	}
+
+	rec := httptest.NewRecorder()
+	require.NoError(t, adapter.Forward(context.Background(), target, req, rec))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	resp := gjson.Parse(rec.Body.String())
+	assert.Equal(t, "", resp.Get("choices.0.message.content").String())
+	assert.Equal(t, "terminal", resp.Get("choices.0.message.tool_calls.0.function.name").String())
+	assert.Equal(t, "ls", gjson.Get(resp.Get("choices.0.message.tool_calls.0.function.arguments").String(), "command").String())
+	assert.Equal(t, "tool_calls", resp.Get("choices.0.finish_reason").String())
+}
+
+// Native tool calls in an aggregated free-tier stream must survive: the
+// aggregator previously collected only content, turning a tool invocation
+// into an empty answer.
+func TestAdapter_AggregateChatSSEPreservesNativeToolCalls(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"and\\\":\\\"pwd\\\"}\"}}]},\"finish_reason\":null}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mimo-v2.6-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	adapter := NewAdapter(&mockClientPool{client: server.Client()}, &mockBreaker{allowed: true}, Config{})
+	target := &domain.Target{
+		Upstream:      &domain.Upstream{Name: "test-oc", Protocol: domain.ProtocolOpenCode, BaseURL: server.URL + "/zen/v1"},
+		UpstreamModel: "mimo-v2.6-flash",
+	}
+	req := ports.ForwardRequest{
+		Method:    http.MethodPost,
+		Path:      "/chat/completions",
+		BodyBytes: []byte(`{"model":"mimo-v2.6-flash","messages":[{"role":"user","content":"where am i"}]}`),
+	}
+
+	rec := httptest.NewRecorder()
+	require.NoError(t, adapter.Forward(context.Background(), target, req, rec))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	resp := gjson.Parse(rec.Body.String())
+	assert.Equal(t, "call_9", resp.Get("choices.0.message.tool_calls.0.id").String())
+	assert.Equal(t, "bash", resp.Get("choices.0.message.tool_calls.0.function.name").String())
+	assert.Equal(t, `{"command":"pwd"}`, resp.Get("choices.0.message.tool_calls.0.function.arguments").String())
+	assert.Equal(t, "tool_calls", resp.Get("choices.0.finish_reason").String())
+}
+
 func TestAdapter_DoesNotRetryOtherBadRequests(t *testing.T) {
 	var mu sync.Mutex
 	var calls int

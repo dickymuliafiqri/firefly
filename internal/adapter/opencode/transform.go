@@ -287,9 +287,15 @@ func NormalizeToolMessages(body []byte) ([]byte, bool) {
 //	input/2/output: must be string; input/2/output: must be array;
 //	input/2/output: must match a schema in anyOf
 //
-// The model still receives the tools and the call/result text, and its new
-// tool calls are unaffected (they are produced, not replayed), so only the
-// history's wire shape changes.
+// The model still receives the tools and the call/result text, so only the
+// history's wire shape changes. That assumption proved wrong for the models
+// behind this refusal, though: instead of producing a native tool call for
+// its next step, the model imitates the flattened format and answers with
+// plain text (`[tool call terminal] {"command": ...}`), which an agent client
+// reads as a final reply and stops on. The adapter therefore converts a
+// recognized textual call in the reply back into a native `tool_calls` entry
+// before anything reaches the client (see ParseTextToolCalls); the flattened
+// prefix is shared by both directions so the two stay in lockstep.
 func FlattenToolHistory(body []byte) ([]byte, bool) {
 	messages := gjson.GetBytes(body, "messages")
 	if !messages.IsArray() {
@@ -334,6 +340,131 @@ func FlattenToolHistory(body []byte) ([]byte, bool) {
 		}
 	}
 	return out, modified
+}
+
+// TextToolCall is one tool call recovered from a reply written in the
+// flattened-history format (`[tool call <name>] <arguments>`).
+type TextToolCall struct {
+	Name      string
+	Arguments string
+}
+
+// RequestToolNames collects the tool names a client request defines, in
+// either the Chat Completions (`function.name`) or the Responses (`name`)
+// spelling. The textual-call rescue validates recovered names against this
+// set: a name the client never offered cannot be a call the client can run.
+func RequestToolNames(body []byte) map[string]bool {
+	names := make(map[string]bool)
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return names
+	}
+	for _, tool := range tools.Array() {
+		name := tool.Get("function.name").String()
+		if name == "" {
+			name = tool.Get("name").String()
+		}
+		if name != "" {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// MayEmitTextToolCalls reports whether the model behind a chat-route upstream
+// is known to answer with textual tool calls instead of native ones. The
+// Responses-backed free models translate their function calls into the
+// flattened text format on the chat route, so a streaming reply from one
+// must be buffered and inspected before it is relayed; other models stream
+// through untouched unless the flattened retry fired for this very request.
+func MayEmitTextToolCalls(model string) bool {
+	return strings.HasPrefix(strings.ToLower(BaseModelID(model)), "subq-savant")
+}
+
+func isJSONObjectText(s string) bool {
+	return gjson.Valid(s) && gjson.Parse(s).IsObject()
+}
+
+// ParseTextToolCalls recovers tool calls written as `[tool call <name>] <json>`
+// lines — the format FlattenToolHistory puts into the replayed history and
+// that some backends then imitate in their reply. It returns the prose that
+// remains around the calls (usually empty: the call is the whole reply), the
+// calls, and whether any call was recognized. Recognition is deliberately
+// strict, because the result replaces a visible answer with a tool
+// invocation: the marker must start a line, the name must be one the client
+// defined, and the arguments must be a complete JSON object, possibly spread
+// over the following lines. Anything else — a mention mid-sentence, an
+// unknown tool, truncated JSON — leaves the reply untouched.
+func ParseTextToolCalls(content string, allowed map[string]bool) (string, []TextToolCall, bool) {
+	const prefix = "[tool call "
+	var prose []string
+	var calls []TextToolCall
+	pendingName := ""
+	var argBuf strings.Builder
+	inArgs := false
+
+	flush := func() bool {
+		args := strings.TrimSpace(argBuf.String())
+		if args == "" {
+			args = "{}"
+		}
+		if !isJSONObjectText(args) {
+			return false
+		}
+		calls = append(calls, TextToolCall{Name: pendingName, Arguments: args})
+		pendingName = ""
+		argBuf.Reset()
+		inArgs = false
+		return true
+	}
+
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		if inArgs {
+			argBuf.WriteString("\n" + line)
+			if isJSONObjectText(strings.TrimSpace(argBuf.String())) && !flush() {
+				return "", nil, false
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, prefix) {
+			prose = append(prose, line)
+			continue
+		}
+		rest := trimmed[len(prefix):]
+		end := strings.Index(rest, "]")
+		if end < 0 {
+			prose = append(prose, line)
+			continue
+		}
+		name := strings.TrimSpace(rest[:end])
+		if name == "" || (len(allowed) > 0 && !allowed[name]) {
+			return "", nil, false
+		}
+		pendingName = name
+		argBuf.Reset()
+		argBuf.WriteString(strings.TrimSpace(rest[end+1:]))
+		switch {
+		case strings.TrimSpace(argBuf.String()) == "":
+			inArgs = true // arguments may start on the next line
+		case isJSONObjectText(strings.TrimSpace(argBuf.String())):
+			if !flush() {
+				return "", nil, false
+			}
+		default:
+			inArgs = true // multi-line arguments; collect until the JSON closes
+		}
+	}
+	if inArgs {
+		if !flush() {
+			return "", nil, false
+		}
+	}
+	if len(calls) == 0 {
+		return "", nil, false
+	}
+	return strings.TrimSpace(strings.Join(prose, "\n")), calls, true
 }
 
 // IsResponsesToolOutputError reports whether an upstream error body is the

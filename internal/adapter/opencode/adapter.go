@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -304,10 +305,15 @@ func buildEndpointURL(u *domain.Upstream, isResponses, isMessages bool) string {
 // tool-output refusal (see FlattenToolHistory). It returns the current response
 // unchanged when the answer is not one of those refusals, when nothing was left
 // to reshape, or when the retry itself failed; the caller then reports exactly
-// what the upstream said.
-func (a *Adapter) retryOnRefusal(ctx context.Context, u *domain.Upstream, orig *http.Request, resp *http.Response, body []byte) *http.Response {
+// what the upstream said. The second return value reports whether the history
+// was flattened for the surviving response: that backend is then liable to
+// imitate the flattened `[tool call <name>] ...` text in its reply instead of
+// emitting a native tool call, so the caller must inspect the reply and
+// convert any textual call back (see relayChatWithTextToolRescue).
+func (a *Adapter) retryOnRefusal(ctx context.Context, u *domain.Upstream, orig *http.Request, resp *http.Response, body []byte) (*http.Response, bool) {
 	current := resp
 	currentBody := body
+	flattened := false
 	for range 2 {
 		buf, _ := openai.RelayBuffered(current.Body, a.maxBytes())
 		_, _ = io.Copy(io.Discard, current.Body)
@@ -321,6 +327,9 @@ func (a *Adapter) retryOnRefusal(ctx context.Context, u *domain.Upstream, orig *
 			next, ok = StripReasoning(currentBody)
 		case IsResponsesToolOutputError(buf):
 			next, ok = FlattenToolHistory(currentBody)
+			if ok {
+				flattened = true
+			}
 		}
 		if !ok {
 			break
@@ -343,7 +352,7 @@ func (a *Adapter) retryOnRefusal(ctx context.Context, u *domain.Upstream, orig *
 		current = retryResp
 		currentBody = next
 	}
-	return current
+	return current, flattened
 }
 
 func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.ForwardRequest, t *domain.Target, body []byte, w http.ResponseWriter) attemptResult {
@@ -481,8 +490,9 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 	// not a requirement, so the request is re-sent once without the reasoning
 	// fields and the answer arrives either way. A 400 is refused before
 	// generation, so the second attempt costs no tokens.
+	flattenedToolHistory := false
 	if resp.StatusCode == http.StatusBadRequest {
-		resp = a.retryOnRefusal(ctx, u, httpReq, resp, outboundBody)
+		resp, flattenedToolHistory = a.retryOnRefusal(ctx, u, httpReq, resp, outboundBody)
 	}
 
 	defer func() {
@@ -571,8 +581,19 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 		}
 	}
 
-	// Standard chat completions relay
+	// Standard chat completions relay. A reply that comes back in the
+	// flattened textual tool-call format instead of native `tool_calls` must
+	// be converted before the client sees it: an agent reads the text as a
+	// final answer and stops mid-task. That happens after a flattened retry
+	// (the model imitates the replayed history) and, on the streaming route,
+	// for the backends known to emit the text format directly, so those
+	// replies are buffered whole — the format cannot be told from prose
+	// until the reply ends. Non-streaming replies are already buffered, so
+	// the conversion there costs nothing and applies to every model.
 	if req.Stream {
+		if flattenedToolHistory || MayEmitTextToolCalls(targetModel) {
+			return a.relayChatWithTextToolRescue(ctx, w, resp, publicModel, outboundBody)
+		}
 		written, sErr := openai.RelaySSE(ctx, w, resp.Body, a.cfg.IdleTimeout)
 		return attemptResult{
 			status:   resp.StatusCode,
@@ -587,6 +608,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 		if aErr != nil {
 			return attemptResult{status: http.StatusInternalServerError, err: aErr}
 		}
+		aggregated = rewriteTextToolCallsJSON(aggregated, outboundBody, publicModel)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(aggregated)
@@ -601,6 +623,7 @@ func (a *Adapter) attempt(ctx context.Context, u *domain.Upstream, req ports.For
 	if rErr != nil {
 		return attemptResult{status: resp.StatusCode, err: rErr}
 	}
+	buf = rewriteTextToolCallsJSON(buf, outboundBody, publicModel)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf)
@@ -1103,6 +1126,368 @@ func (a *Adapter) aggregateResponsesStream(ctx context.Context, body io.Reader, 
 	return json.Marshal(respObj)
 }
 
+// chatToolCall is one native tool call in a Chat Completions message.
+type chatToolCall struct {
+	ID        string
+	Type      string
+	Name      string
+	Arguments string
+}
+
+// parsedChatCompletion is the slice of a chat completion the textual
+// tool-call rescue needs: the visible answer, any native tool calls, and the
+// usage the final streaming chunk carries.
+type parsedChatCompletion struct {
+	ID              string
+	Created         int64
+	Model           string
+	Content         string
+	Reasoning       string
+	Finish          string
+	ToolCalls       []chatToolCall
+	UsagePrompt     int
+	UsageCompletion int
+	UsageTotal      int
+}
+
+func parseChatCompletionJSON(raw []byte, publicModel string) (parsedChatCompletion, bool) {
+	if !gjson.ValidBytes(raw) {
+		return parsedChatCompletion{}, false
+	}
+	root := gjson.ParseBytes(raw)
+	choices := root.Get("choices")
+	if !choices.IsArray() || len(choices.Array()) == 0 {
+		return parsedChatCompletion{}, false
+	}
+	comp := parsedChatCompletion{
+		ID:      root.Get("id").String(),
+		Created: root.Get("created").Int(),
+		Model:   root.Get("model").String(),
+		Finish:  choices.Array()[0].Get("finish_reason").String(),
+	}
+	if comp.Model == "" {
+		comp.Model = publicModel
+	}
+	msg := choices.Array()[0].Get("message")
+	comp.Content = toolContentText(msg.Get("content"))
+	if reasoning := msg.Get("reasoning_content"); reasoning.Type == gjson.String {
+		comp.Reasoning = reasoning.String()
+	}
+	for _, tc := range msg.Get("tool_calls").Array() {
+		args := tc.Get("function.arguments")
+		argText := args.String()
+		if args.Exists() && args.Type != gjson.String {
+			argText = args.Raw
+		}
+		comp.ToolCalls = append(comp.ToolCalls, chatToolCall{
+			ID:        tc.Get("id").String(),
+			Type:      tc.Get("type").String(),
+			Name:      tc.Get("function.name").String(),
+			Arguments: argText,
+		})
+	}
+	if usage := root.Get("usage"); usage.Exists() {
+		comp.UsagePrompt = int(usage.Get("prompt_tokens").Int())
+		if comp.UsagePrompt == 0 {
+			comp.UsagePrompt = int(usage.Get("input_tokens").Int())
+		}
+		comp.UsageCompletion = int(usage.Get("completion_tokens").Int())
+		if comp.UsageCompletion == 0 {
+			comp.UsageCompletion = int(usage.Get("output_tokens").Int())
+		}
+		comp.UsageTotal = int(usage.Get("total_tokens").Int())
+	}
+	return comp, true
+}
+
+func marshalChatCompletion(comp *parsedChatCompletion, publicModel string) []byte {
+	id := comp.ID
+	if id == "" {
+		id = "chatcmpl-opencode-" + GenerateRequestID()
+	}
+	created := comp.Created
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	model := comp.Model
+	if model == "" {
+		model = publicModel
+	}
+	finish := comp.Finish
+	if len(comp.ToolCalls) > 0 {
+		finish = "tool_calls"
+	} else if finish == "" {
+		finish = "stop"
+	}
+	msg := map[string]any{
+		"role":    "assistant",
+		"content": comp.Content,
+	}
+	if comp.Reasoning != "" {
+		msg["reasoning_content"] = comp.Reasoning
+	}
+	if len(comp.ToolCalls) > 0 {
+		msg["tool_calls"] = chatToolCallsWire(comp.ToolCalls)
+	}
+	respObj := map[string]any{
+		"id":      id,
+		"object":  "chat.completion",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{
+			{
+				"index":         0,
+				"message":       msg,
+				"finish_reason": finish,
+			},
+		},
+	}
+	if comp.UsagePrompt > 0 || comp.UsageCompletion > 0 || comp.UsageTotal > 0 {
+		total := comp.UsageTotal
+		if total == 0 {
+			total = comp.UsagePrompt + comp.UsageCompletion
+		}
+		respObj["usage"] = map[string]int{
+			"prompt_tokens":     comp.UsagePrompt,
+			"completion_tokens": comp.UsageCompletion,
+			"total_tokens":      total,
+		}
+	}
+	raw, _ := json.Marshal(respObj)
+	return raw
+}
+
+func chatToolCallsWire(calls []chatToolCall) []map[string]any {
+	wire := make([]map[string]any, 0, len(calls))
+	for _, call := range calls {
+		typ := call.Type
+		if typ == "" {
+			typ = "function"
+		}
+		args := call.Arguments
+		if args == "" {
+			args = "{}"
+		}
+		wire = append(wire, map[string]any{
+			"id":   call.ID,
+			"type": typ,
+			"function": map[string]any{
+				"name":      call.Name,
+				"arguments": args,
+			},
+		})
+	}
+	return wire
+}
+
+// applyTextToolCallRescue converts a reply written in the flattened textual
+// tool-call format into native tool calls, in place. It is a no-op — leaving
+// the reply exactly as upstream sent it — when the reply already carries
+// native tool calls, when no call is recognized, or when a recognized name
+// is not a tool the client defined.
+func applyTextToolCallRescue(comp *parsedChatCompletion, clientBody []byte) bool {
+	if comp == nil || len(comp.ToolCalls) > 0 {
+		return false
+	}
+	prose, calls, ok := ParseTextToolCalls(comp.Content, RequestToolNames(clientBody))
+	if !ok {
+		return false
+	}
+	comp.Content = prose
+	comp.Finish = "tool_calls"
+	comp.ToolCalls = nil
+	for _, call := range calls {
+		comp.ToolCalls = append(comp.ToolCalls, chatToolCall{
+			ID:        "call_" + strings.TrimPrefix(GenerateRequestID(), "msg_"),
+			Type:      "function",
+			Name:      call.Name,
+			Arguments: call.Arguments,
+		})
+	}
+	return true
+}
+
+// rewriteTextToolCallsJSON applies the textual tool-call rescue to a buffered
+// JSON chat completion. A body it cannot parse, or parses without a
+// recognized textual call, is returned byte-identical.
+func rewriteTextToolCallsJSON(raw, clientBody []byte, publicModel string) []byte {
+	comp, ok := parseChatCompletionJSON(raw, publicModel)
+	if !ok || !applyTextToolCallRescue(&comp, clientBody) {
+		return raw
+	}
+	return marshalChatCompletion(&comp, publicModel)
+}
+
+// writeChatCompletionAsSSE renders a parsed chat completion as a streaming
+// response: prose (if any) as content chunks, then each tool call as one
+// complete chunk an agent client can execute on `[DONE]`.
+func writeChatCompletionAsSSE(w http.ResponseWriter, comp *parsedChatCompletion, publicModel string) (int64, error) {
+	f, _ := w.(flusher)
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if f != nil {
+		f.Flush()
+	}
+
+	id := comp.ID
+	if id == "" {
+		id = "chatcmpl-opencode-" + GenerateRequestID()
+	}
+	created := comp.Created
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	model := comp.Model
+	if model == "" {
+		model = publicModel
+	}
+
+	var written int64
+	writeChunk := func(delta map[string]any, finish string, withUsage bool) error {
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         delta,
+					"finish_reason": nil,
+				},
+			},
+		}
+		if finish != "" {
+			chunk["choices"].([]map[string]any)[0]["finish_reason"] = finish
+		}
+		if withUsage && (comp.UsagePrompt > 0 || comp.UsageCompletion > 0 || comp.UsageTotal > 0) {
+			total := comp.UsageTotal
+			if total == 0 {
+				total = comp.UsagePrompt + comp.UsageCompletion
+			}
+			chunk["usage"] = map[string]int{
+				"prompt_tokens":     comp.UsagePrompt,
+				"completion_tokens": comp.UsageCompletion,
+				"total_tokens":      total,
+			}
+		}
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		n, werr := io.WriteString(w, "data: "+string(raw)+"\n\n")
+		written += int64(n)
+		if f != nil {
+			f.Flush()
+		}
+		return werr
+	}
+
+	if err := writeChunk(map[string]any{"role": "assistant"}, "", false); err != nil {
+		return written, err
+	}
+	if comp.Reasoning != "" {
+		if err := writeChunk(map[string]any{"reasoning_content": comp.Reasoning}, "", false); err != nil {
+			return written, err
+		}
+	}
+	if comp.Content != "" {
+		if err := writeChunk(map[string]any{"content": comp.Content}, "", false); err != nil {
+			return written, err
+		}
+	}
+	for i, call := range comp.ToolCalls {
+		args := call.Arguments
+		if args == "" {
+			args = "{}"
+		}
+		typ := call.Type
+		if typ == "" {
+			typ = "function"
+		}
+		tcChunk := map[string]any{
+			"index": i,
+			"id":    call.ID,
+			"type":  typ,
+			"function": map[string]any{
+				"name":      call.Name,
+				"arguments": args,
+			},
+		}
+		if err := writeChunk(map[string]any{"tool_calls": []any{tcChunk}}, "", false); err != nil {
+			return written, err
+		}
+	}
+	finish := comp.Finish
+	if len(comp.ToolCalls) > 0 {
+		finish = "tool_calls"
+	} else if finish == "" {
+		finish = "stop"
+	}
+	if err := writeChunk(map[string]any{}, finish, true); err != nil {
+		return written, err
+	}
+	n, werr := io.WriteString(w, "data: [DONE]\n\n")
+	written += int64(n)
+	if f != nil {
+		f.Flush()
+	}
+	return written, werr
+}
+
+// relayChatWithTextToolRescue buffers a streaming chat reply whole,
+// aggregates it, converts any textual tool call in it to a native one, and
+// renders the result as a fresh stream. Buffering is the price of the
+// rescue: a textual call is indistinguishable from prose that merely
+// mentions the format until the reply is complete, and relaying the first
+// tokens verbatim would commit the text to the client.
+func (a *Adapter) relayChatWithTextToolRescue(ctx context.Context, w http.ResponseWriter, resp *http.Response, publicModel string, clientBody []byte) attemptResult {
+	var raw []byte
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		aggregated, aErr := a.aggregateChatSSE(ctx, resp.Body, publicModel)
+		if aErr != nil {
+			return attemptResult{status: http.StatusInternalServerError, err: aErr}
+		}
+		raw = aggregated
+	} else {
+		buf, rErr := openai.RelayBuffered(resp.Body, a.maxBytes())
+		if rErr != nil {
+			return attemptResult{status: resp.StatusCode, err: rErr}
+		}
+		raw = buf
+	}
+
+	comp, ok := parseChatCompletionJSON(raw, publicModel)
+	if !ok {
+		// Not a completion this adapter can parse; replay it untouched
+		// rather than synthesizing an empty answer over the upstream's.
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Connection", "keep-alive")
+		h.Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		n, werr := w.Write(raw)
+		if f, ok := w.(flusher); ok {
+			f.Flush()
+		}
+		return attemptResult{status: http.StatusOK, headers: resp.Header.Clone(), streamed: n > 0, err: werr}
+	}
+
+	applyTextToolCallRescue(&comp, clientBody)
+	written, wErr := writeChatCompletionAsSSE(w, &comp, publicModel)
+	return attemptResult{
+		status:   resp.StatusCode,
+		headers:  resp.Header.Clone(),
+		streamed: written > 0,
+		err:      wErr,
+	}
+}
+
 func (a *Adapter) aggregateChatSSE(ctx context.Context, body io.Reader, publicModel string) ([]byte, error) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8<<20)
@@ -1113,6 +1498,11 @@ func (a *Adapter) aggregateChatSSE(ctx context.Context, body io.Reader, publicMo
 	var reasoning strings.Builder
 	var finishReason string
 	var usage map[string]any
+	// Native tool calls stream as indexed fragments (id/name once, then
+	// argument deltas). They must survive aggregation: dropping them here
+	// turned a tool invocation into a content-only answer with a
+	// `tool_calls` finish reason and nothing for the agent to execute.
+	toolByIndex := make(map[int]*chatToolCall)
 
 	for scanner.Scan() {
 		select {
@@ -1158,6 +1548,27 @@ func (a *Adapter) aggregateChatSSE(ctx context.Context, body io.Reader, publicMo
 				if rText := delta.Get("reasoning_content").String(); rText != "" {
 					reasoning.WriteString(rText)
 				}
+				for pos, tc := range delta.Get("tool_calls").Array() {
+					idx := pos
+					if iv := tc.Get("index"); iv.Exists() {
+						idx = int(iv.Int())
+					}
+					cur, exists := toolByIndex[idx]
+					if !exists {
+						cur = &chatToolCall{Type: "function"}
+						toolByIndex[idx] = cur
+					}
+					if callID := tc.Get("id").String(); callID != "" {
+						cur.ID = callID
+					}
+					if typ := tc.Get("type").String(); typ != "" {
+						cur.Type = typ
+					}
+					if name := tc.Get("function.name").String(); name != "" {
+						cur.Name = name
+					}
+					cur.Arguments += tc.Get("function.arguments").String()
+				}
 			}
 			if fr := c0.Get("finish_reason").String(); fr != "" {
 				finishReason = fr
@@ -1177,6 +1588,9 @@ func (a *Adapter) aggregateChatSSE(ctx context.Context, body io.Reader, publicMo
 	if finishReason == "" {
 		finishReason = "stop"
 	}
+	if len(toolByIndex) > 0 && finishReason == "stop" {
+		finishReason = "tool_calls"
+	}
 
 	msg := map[string]any{
 		"role":    "assistant",
@@ -1184,6 +1598,18 @@ func (a *Adapter) aggregateChatSSE(ctx context.Context, body io.Reader, publicMo
 	}
 	if reasoning.Len() > 0 {
 		msg["reasoning_content"] = reasoning.String()
+	}
+	if len(toolByIndex) > 0 {
+		indexes := make([]int, 0, len(toolByIndex))
+		for idx := range toolByIndex {
+			indexes = append(indexes, idx)
+		}
+		sort.Ints(indexes)
+		calls := make([]chatToolCall, 0, len(indexes))
+		for _, idx := range indexes {
+			calls = append(calls, *toolByIndex[idx])
+		}
+		msg["tool_calls"] = chatToolCallsWire(calls)
 	}
 
 	respObj := map[string]any{
